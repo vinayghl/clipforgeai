@@ -193,3 +193,102 @@ export interface ActiveUploadItem {
   errorMessage?: string;
 }
 
+export const AUTO_PIPELINE_STAGES = [
+  'UPLOADED',
+  'QUEUED',
+  'ANALYZING VIDEO',
+  'TRANSCRIBING',
+  'FINDING HIGHLIGHTS',
+  'GENERATING CLIPS',
+  'ADDING SUBTITLES',
+  'EDITING AND RENDERING',
+  'GENERATING METADATA',
+  'UPLOADING TO YOUTUBE',
+  'PUBLISHED',
+] as const;
+
+export type AutoPipelineStage = (typeof AUTO_PIPELINE_STAGES)[number];
+export type PublishFrequencyMode = 'immediate' | 'spaced' | 'daily_slots';
+
+export interface AutomationSettings {
+  autoProcessOnUpload: boolean;
+  autoPublishEnabled: boolean;
+  maxClipsPerVideo: number;
+  minQualityScore: number;
+  minClipDuration: number;
+  maxClipDuration: number;
+  publishFrequency: PublishFrequencyMode;
+  dailyLimit: number;
+  uploadSpacingMinutes: number;
+  defaultVisibility: YouTubePrivacyStatus;
+  autoMetadataEnabled: boolean;
+  backgroundMusicEnabled: boolean;
+  defaultMusicTrackId: string;
+  defaultSubtitleStyle: SubtitleStyle;
+  timezone: string;
+  preferredSlots: string[];
+  updatedAt?: string;
+}
+
+export interface AutoPipelineClipItem {
+  clipId: string;
+  index: number;
+  stage: AutoPipelineStage;
+  status: 'queued' | 'processing' | 'waiting_schedule' | 'published' | 'rendered_only' | 'failed';
+  progress: number;
+  startTime: number;
+  endTime: number;
+  duration: number;
+  highlightScore: number;
+  reason: string;
+  title: string;
+  description: string;
+  hashtags: string[];
+  keywords: string[];
+  transcriptSnippet?: string;
+  filePath?: string;
+  thumbnailPath?: string;
+  mediaToken?: string;
+  youtubeVideoId?: string;
+  watchUrl?: string;
+  scheduleId?: string;
+  scheduledFor?: string;
+  retryCount: number;
+  errorMessage?: string;
+  updatedAt: number;
+}
+
+export interface AutoPipelineLogEntry {
+  at: number;
+  stage: string;
+  level: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+  clipId?: string;
+}
+
+export interface AutoPipelineJob {
+  jobId: string;
+  uid: string;
+  sourceVideoId: string;
+  sourceVideoName: string;
+  stage: AutoPipelineStage;
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed';
+  progress: number;
+  durationSeconds: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  codec?: string;
+  thumbnailPath?: string;
+  videoMediaToken?: string;
+  detectedHighlightsCount: number;
+  clipsGeneratedCount: number;
+  clipsPublishedCount: number;
+  retryCount: number;
+  errorMessage?: string;
+  clips: AutoPipelineClipItem[];
+  logs: AutoPipelineLogEntry[];
+  createdAt: number;
+  updatedAt: number;
+}
+

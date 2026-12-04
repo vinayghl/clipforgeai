@@ -6,6 +6,8 @@ import {
   deleteServerMusicTrack,
   deleteServerSchedule,
   deleteServerVideo,
+  fetchAutomationJobs,
+  fetchAutomationSettings,
   fetchHighlightJob,
   fetchServerHealth,
   fetchServerSchedules,
@@ -14,10 +16,13 @@ import {
   processVideoHighlights,
   publishClipToYouTube,
   renderClipWithEffects,
+  retryAutomationPipelineJob,
   setServerScheduleStatus,
   signClipMediaAccess,
   signMediaAccess,
   signMusicMediaAccess,
+  startAutomationPipelineForVideo,
+  updateAutomationSettings,
   updateServerScheduleSettings,
   uploadMusicTrackFile,
   uploadVideoWithProgress,
@@ -59,6 +64,8 @@ import {
 } from '../services/firestoreService';
 import type {
   ActiveUploadItem,
+  AutomationSettings,
+  AutoPipelineJob,
   ClipAssetRecord,
   ClipMetadataRecord,
   ClipRecord,
@@ -85,13 +92,15 @@ interface StudioDataContextValue {
   publishingLogs: PublishingLogRecord[];
   musicTracks: MusicTrackRecord[];
   settings: UserSettings | null;
+  automationSettings: AutomationSettings | null;
+  autoPipelineJobs: AutoPipelineJob[];
   serverHealth: ServerHealthResponse | null;
   dataLoading: boolean;
   activeUploads: ActiveUploadItem[];
   mediaTokens: Record<string, string>;
   mediaVersions: Record<string, number>;
   transcriptsByJob: Record<string, TranscriptSegment[]>;
-  startVideoUpload: (file: File) => Promise<void>;
+  startVideoUpload: (file: File, options?: { autoStart?: boolean }) => Promise<void>;
   cancelVideoUpload: (videoId: string) => void;
   dismissUploadItem: (videoId: string) => void;
   retryVideoInspection: (video: SourceVideo) => Promise<void>;
@@ -143,6 +152,10 @@ interface StudioDataContextValue {
   cancelOrDeleteSchedule: (schedule: ScheduleRecord) => Promise<void>;
   syncSchedulerSettings: (dailyLimit: number, autoPublishPaused: boolean) => Promise<void>;
   syncSchedulesWithServer: () => Promise<void>;
+  saveAutomationPreferences: (patch: Partial<AutomationSettings>) => Promise<AutomationSettings>;
+  triggerAutoPipelineForVideo: (video: SourceVideo) => Promise<AutoPipelineJob>;
+  retryAutoJob: (jobId: string) => Promise<AutoPipelineJob>;
+  refreshAutoPipelineJobs: () => Promise<void>;
 }
 
 const StudioDataContext = createContext<StudioDataContextValue | null>(null);
@@ -169,6 +182,8 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
   const [publishingLogs, setPublishingLogs] = useState<PublishingLogRecord[]>([]);
   const [musicTracks, setMusicTracks] = useState<MusicTrackRecord[]>([]);
   const [settings, setSettings] = useState<UserSettings | null>(null);
+  const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null);
+  const [autoPipelineJobs, setAutoPipelineJobs] = useState<AutoPipelineJob[]>([]);
   const [serverHealth, setServerHealth] = useState<ServerHealthResponse | null>(null);
   const [dataLoading, setDataLoading] = useState(true);
 
@@ -179,10 +194,20 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
 
   const uploadHandlesRef = useRef<Record<string, UploadTaskHandle>>({});
   const pollTimersRef = useRef<Record<string, number>>({});
+  const sourceVideosRef = useRef<SourceVideo[]>([]);
   const clipsRef = useRef<ClipRecord[]>([]);
   const schedulesRef = useRef<ScheduleRecord[]>([]);
   const settingsRef = useRef<UserSettings | null>(null);
   const syncedTerminalSchedulesRef = useRef<Set<string>>(new Set());
+  const syncedAutoInspectRef = useRef<Set<string>>(new Set());
+  const syncedAutoClipRef = useRef<Set<string>>(new Set());
+  const syncedAutoPubRef = useRef<Set<string>>(new Set());
+  const syncedAutoCompleteRef = useRef<Set<string>>(new Set());
+  const reconcilingAutoRef = useRef(false);
+
+  useEffect(() => {
+    sourceVideosRef.current = sourceVideos;
+  }, [sourceVideos]);
 
   useEffect(() => {
     clipsRef.current = clips;
@@ -223,6 +248,8 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
       setPublishingLogs([]);
       setMusicTracks([]);
       setSettings(null);
+      setAutomationSettings(null);
+      setAutoPipelineJobs([]);
       setDataLoading(false);
       return;
     }
@@ -324,9 +351,170 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
     }
   }, [user]);
 
+  const reconcileAutoJobsToFirestore = useCallback(
+    async (jobs: AutoPipelineJob[], uid: string) => {
+      if (reconcilingAutoRef.current) return;
+      reconcilingAutoRef.current = true;
+      try {
+        const videoMap = new Map(sourceVideosRef.current.map((v) => [v.id, v]));
+        const clipMap = new Map(clipsRef.current.map((c) => [c.id, c]));
+        const scheduleClipIds = new Set(schedulesRef.current.map((s) => s.clipId));
+
+        const tokenUpdates: Record<string, string> = {};
+        for (const job of jobs) {
+          if (job.videoMediaToken) {
+            tokenUpdates[job.sourceVideoId] = job.videoMediaToken;
+          }
+          for (const c of job.clips) {
+            if (c.mediaToken) {
+              tokenUpdates[c.clipId] = c.mediaToken;
+            }
+          }
+        }
+        if (Object.keys(tokenUpdates).length > 0) {
+          setMediaTokens((prev) => ({ ...prev, ...tokenUpdates }));
+        }
+
+        for (const job of jobs) {
+          const fsVideo = videoMap.get(job.sourceVideoId);
+          if (!fsVideo) continue;
+
+          if (
+            job.durationSeconds > 0 &&
+            job.width &&
+            job.height &&
+            (fsVideo.status === 'inspecting' || fsVideo.status === 'uploaded') &&
+            !syncedAutoInspectRef.current.has(job.sourceVideoId)
+          ) {
+            syncedAutoInspectRef.current.add(job.sourceVideoId);
+            await updateSourceVideoInspection(job.sourceVideoId, {
+              duration: job.durationSeconds,
+              width: job.width,
+              height: job.height,
+              fps: job.fps || 30,
+              codec: job.codec || 'h264',
+              thumbnailPath: job.thumbnailPath || '',
+            }).catch(() => undefined);
+
+            setActiveUploads((prev) =>
+              prev.map((item) =>
+                item.videoId === job.sourceVideoId ? { ...item, phase: 'ready', progress: 100 } : item
+              )
+            );
+          }
+
+          for (const c of job.clips) {
+            if (c.filePath && !clipMap.has(c.clipId) && !syncedAutoClipRef.current.has(c.clipId)) {
+              syncedAutoClipRef.current.add(c.clipId);
+              await createClipRecord({
+                clipId: c.clipId,
+                userId: uid,
+                sourceVideoId: job.sourceVideoId,
+                startTime: c.startTime,
+                endTime: c.endTime,
+                duration: c.duration,
+                title: c.title,
+                description: c.description,
+                highlightScore: c.highlightScore,
+                reason: c.reason,
+                filePath: c.filePath,
+                thumbnailPath: c.thumbnailPath,
+              }).catch(() => undefined);
+
+              await upsertClipMetadataRecord({
+                metadataId: `meta_${c.clipId}`,
+                userId: uid,
+                clipId: c.clipId,
+                title: c.title,
+                description: c.description,
+                hashtags: c.hashtags?.length ? c.hashtags : ['#Shorts'],
+                keywords: c.keywords || [],
+                isUpdate: false,
+              }).catch(() => undefined);
+            }
+
+            const pubKey = `${c.clipId}:${c.status}:${c.youtubeVideoId || ''}`;
+            const fsClip = clipMap.get(c.clipId);
+            if (
+              fsClip &&
+              fsClip.publishingStatus !== 'published' &&
+              !syncedAutoPubRef.current.has(pubKey) &&
+              (c.status === 'published' || c.status === 'waiting_schedule' || c.status === 'failed')
+            ) {
+              syncedAutoPubRef.current.add(pubKey);
+              const targetPubStatus =
+                c.status === 'published'
+                  ? 'published'
+                  : c.status === 'waiting_schedule'
+                    ? 'scheduled'
+                    : 'failed';
+              await updateClipPublishingStatus(c.clipId, targetPubStatus).catch(() => undefined);
+
+              if (c.status === 'published' && c.youtubeVideoId && !scheduleClipIds.has(c.clipId)) {
+                const schId = `sch_${c.clipId.slice(0, 24)}`;
+                await createScheduleRecord({
+                  scheduleId: schId,
+                  userId: uid,
+                  clipId: c.clipId,
+                  scheduledFor: new Date().toISOString(),
+                  timezone: settingsRef.current?.timezone || 'Asia/Kolkata',
+                  status: 'published',
+                  youtubeVideoId: c.youtubeVideoId,
+                }).catch(() => undefined);
+
+                await createPublishingLog({
+                  logId: generateSafeId('log'),
+                  userId: uid,
+                  clipId: c.clipId,
+                  youtubeVideoId: c.youtubeVideoId,
+                  action: 'auto_youtube_published',
+                  status: 'success',
+                  message: `Auto-published "${c.title}" to YouTube (${c.watchUrl || c.youtubeVideoId}).`,
+                }).catch(() => undefined);
+              }
+            }
+          }
+
+          if (
+            (job.status === 'completed' || job.status === 'partial') &&
+            fsVideo.status !== 'completed' &&
+            !syncedAutoCompleteRef.current.has(job.jobId)
+          ) {
+            syncedAutoCompleteRef.current.add(job.jobId);
+            await markSourceVideoCompleted(job.sourceVideoId, job.clipsGeneratedCount).catch(() => undefined);
+          }
+        }
+      } finally {
+        reconcilingAutoRef.current = false;
+      }
+    },
+    []
+  );
+
+  const refreshAutoPipelineJobs = useCallback(async () => {
+    if (!user) return;
+    try {
+      const jobs = await fetchAutomationJobs();
+      setAutoPipelineJobs(jobs);
+      await reconcileAutoJobsToFirestore(jobs, user.uid);
+    } catch {
+      // Non-fatal background refresh
+    }
+  }, [reconcileAutoJobsToFirestore, user]);
+
+  useEffect(() => {
+    if (!user || autoPipelineJobs.length === 0) return;
+    void reconcileAutoJobsToFirestore(autoPipelineJobs, user.uid);
+  }, [user, autoPipelineJobs, sourceVideos.length, clips.length, reconcileAutoJobsToFirestore]);
+
   useEffect(() => {
     if (!authReady || !user) return;
+    void fetchAutomationSettings()
+      .then(setAutomationSettings)
+      .catch(() => undefined);
+    void refreshAutoPipelineJobs();
     void syncSchedulesWithServer();
+
     const timer = window.setInterval(() => {
       const hasActiveQueue = schedulesRef.current.some(
         (s) => s.status === 'scheduled' || s.status === 'publishing'
@@ -335,8 +523,16 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         void syncSchedulesWithServer();
       }
     }, 15000);
-    return () => window.clearInterval(timer);
-  }, [authReady, user, syncSchedulesWithServer]);
+
+    const autoTimer = window.setInterval(() => {
+      void refreshAutoPipelineJobs();
+    }, 3000);
+
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(autoTimer);
+    };
+  }, [authReady, user, refreshAutoPipelineJobs, syncSchedulesWithServer]);
 
   const ensureMediaToken = useCallback(
     async (videoId: string): Promise<string> => {
@@ -432,11 +628,12 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
   );
 
   const startVideoUpload = useCallback(
-    async (file: File) => {
+    async (file: File, options?: { autoStart?: boolean }) => {
       if (!user) {
         throw new Error('Please sign in before uploading videos.');
       }
 
+      const autoStart = options?.autoStart !== false;
       const videoId = generateSafeId('vid');
       const jobId = generateSafeId('job');
 
@@ -453,15 +650,20 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         ...prev,
       ]);
 
-      const handle = uploadVideoWithProgress(file, videoId, (loaded, _total, percent) => {
-        setActiveUploads((prev) =>
-          prev.map((item) =>
-            item.videoId === videoId
-              ? { ...item, progress: percent, uploadedBytes: loaded }
-              : item
-          )
-        );
-      });
+      const handle = uploadVideoWithProgress(
+        file,
+        videoId,
+        (loaded, _total, percent) => {
+          setActiveUploads((prev) =>
+            prev.map((item) =>
+              item.videoId === videoId
+                ? { ...item, progress: percent, uploadedBytes: loaded }
+                : item
+            )
+          );
+        },
+        { autoStart }
+      );
 
       uploadHandlesRef.current[videoId] = handle;
 
@@ -472,7 +674,13 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         setMediaTokens((prev) => ({ ...prev, [videoId]: uploaded.mediaToken }));
         setActiveUploads((prev) =>
           prev.map((item) =>
-            item.videoId === videoId ? { ...item, phase: 'inspecting', progress: 100 } : item
+            item.videoId === videoId
+              ? {
+                  ...item,
+                  phase: uploaded.autoPipelineJobId ? 'ready' : 'inspecting',
+                  progress: 100,
+                }
+              : item
           )
         );
 
@@ -487,23 +695,28 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
           storageProvider: uploaded.storageProvider,
         });
 
-        await createProcessingJobRecord({
-          jobId,
-          userId: user.uid,
-          sourceVideoId: videoId,
-          stage: 'upload_inspection',
-          idempotencyKey: `inspect_${videoId}`,
-        });
-
         await createPublishingLog({
           logId: generateSafeId('log'),
           userId: user.uid,
-          action: 'video_uploaded',
+          action: uploaded.autoPipelineJobId ? 'auto_pipeline_started' : 'video_uploaded',
           status: 'info',
-          message: `Uploaded "${uploaded.originalName}" to ${uploaded.storageProvider} storage.`,
+          message: uploaded.autoPipelineJobId
+            ? `Uploaded "${uploaded.originalName}" and automatically launched server Video-to-Shorts pipeline (${uploaded.autoPipelineJobId}).`
+            : `Uploaded "${uploaded.originalName}" to ${uploaded.storageProvider} storage.`,
         });
 
-        void runInspectionPipeline(videoId, user.uid, jobId);
+        if (uploaded.autoPipelineJobId) {
+          void refreshAutoPipelineJobs();
+        } else {
+          await createProcessingJobRecord({
+            jobId,
+            userId: user.uid,
+            sourceVideoId: videoId,
+            stage: 'upload_inspection',
+            idempotencyKey: `inspect_${videoId}`,
+          });
+          void runInspectionPipeline(videoId, user.uid, jobId);
+        }
       } catch (err) {
         delete uploadHandlesRef.current[videoId];
         const isCancelled = err instanceof DOMException && err.name === 'AbortError';
@@ -524,7 +737,7 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         }
       }
     },
-    [runInspectionPipeline, user]
+    [refreshAutoPipelineJobs, runInspectionPipeline, user]
   );
 
   const cancelVideoUpload = useCallback((videoId: string) => {
@@ -1123,6 +1336,33 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
     [clips, processingJobs, user]
   );
 
+  const saveAutomationPreferences = useCallback(
+    async (patch: Partial<AutomationSettings>): Promise<AutomationSettings> => {
+      const saved = await updateAutomationSettings(patch);
+      setAutomationSettings(saved);
+      return saved;
+    },
+    []
+  );
+
+  const triggerAutoPipelineForVideo = useCallback(
+    async (video: SourceVideo): Promise<AutoPipelineJob> => {
+      const job = await startAutomationPipelineForVideo(video.id, video.originalName);
+      await refreshAutoPipelineJobs();
+      return job;
+    },
+    [refreshAutoPipelineJobs]
+  );
+
+  const retryAutoJob = useCallback(
+    async (jobId: string): Promise<AutoPipelineJob> => {
+      const job = await retryAutomationPipelineJob(jobId);
+      await refreshAutoPipelineJobs();
+      return job;
+    },
+    [refreshAutoPipelineJobs]
+  );
+
   return (
     <StudioDataContext.Provider
       value={{
@@ -1137,6 +1377,8 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         publishingLogs,
         musicTracks,
         settings,
+        automationSettings,
+        autoPipelineJobs,
         serverHealth,
         dataLoading,
         activeUploads,
@@ -1165,6 +1407,10 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         cancelOrDeleteSchedule,
         syncSchedulerSettings,
         syncSchedulesWithServer,
+        saveAutomationPreferences,
+        triggerAutoPipelineForVideo,
+        retryAutoJob,
+        refreshAutoPipelineJobs,
       }}
     >
       {children}

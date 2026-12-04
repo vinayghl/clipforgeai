@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Film, Play, RefreshCw, Scissors, Search, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Film, Play, RefreshCw, Rocket, Scissors, Search, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useStudioData } from '../hooks/useStudioData';
 import type { SourceVideo } from '../types/studio';
 import { VideoPreviewModal } from '../components/VideoPreviewModal';
@@ -18,15 +18,18 @@ export function VideoLibraryPage() {
   const {
     sourceVideos,
     processingJobs,
+    autoPipelineJobs,
     mediaTokens,
     serverHealth,
     ensureMediaToken,
     retryVideoInspection,
     startHighlightGeneration,
+    triggerAutoPipelineForVideo,
     deleteVideoAndArtifacts,
     settings,
     dataLoading,
   } = useStudioData();
+  const navigate = useNavigate();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<
@@ -79,6 +82,19 @@ export function VideoLibraryPage() {
       await startHighlightGeneration(video, regenerate);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to start highlight detection.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRunAutoPipeline = async (video: SourceVideo) => {
+    setBusyId(video.id);
+    setActionError(null);
+    try {
+      await triggerAutoPipelineForVideo(video);
+      navigate('/processing');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to launch autonomous pipeline.');
     } finally {
       setBusyId(null);
     }
@@ -207,9 +223,15 @@ export function VideoLibraryPage() {
                 j.sourceVideoId === video.id &&
                 (j.status === 'running' || j.status === 'queued')
             );
+            const activeAutoJob = autoPipelineJobs.find(
+              (j) =>
+                j.sourceVideoId === video.id &&
+                (j.status === 'running' || j.status === 'queued')
+            );
 
             const canGenerate =
               (video.status === 'ready' || video.status === 'completed') &&
+              !activeAutoJob &&
               busyId !== video.id &&
               serverHealth?.geminiConfigured !== false;
 
@@ -274,30 +296,38 @@ export function VideoLibraryPage() {
                       )}
                     </p>
 
-                    {video.status === 'processing' && activeJob && (
+                    {(video.status === 'processing' || activeAutoJob) && (activeJob || activeAutoJob) && (
                       <div className="space-y-1 pt-1">
                         <div className="flex items-center justify-between text-[11px] text-blue-300">
-                          <span className="capitalize">{activeJob.stage.replace('_', ' ')}</span>
-                          <span className="font-mono-tabular">{activeJob.progress}%</span>
+                          <span className="capitalize">
+                            {activeAutoJob
+                              ? activeAutoJob.stage
+                              : activeJob?.stage.replace('_', ' ')}
+                          </span>
+                          <span className="font-mono-tabular">
+                            {activeAutoJob ? activeAutoJob.progress : activeJob?.progress}%
+                          </span>
                         </div>
                         <div className="h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
                           <div
                             className="h-full bg-blue-500 transition-all duration-300"
-                            style={{ width: `${Math.max(8, activeJob.progress)}%` }}
+                            style={{
+                              width: `${Math.max(8, activeAutoJob ? activeAutoJob.progress : (activeJob?.progress ?? 8))}%`,
+                            }}
                           />
                         </div>
                       </div>
                     )}
 
-                    {video.errorMessage && video.status !== 'processing' && video.status !== 'completed' && (
+                    {video.errorMessage && video.status !== 'processing' && video.status !== 'completed' && !activeAutoJob && (
                       <p className="text-xs text-red-400 line-clamp-3">
                         {formatDisplayError(video.errorMessage)}
                       </p>
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06]">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06] flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
                         onClick={() => setPreviewVideo(video)}
@@ -307,41 +337,54 @@ export function VideoLibraryPage() {
                         <span>Preview</span>
                       </button>
 
-                      {(video.status === 'ready' || video.status === 'completed') && (
-                        <button
-                          type="button"
-                          disabled={!canGenerate}
-                          onClick={() =>
-                            void handleGenerateHighlights(video, video.status === 'completed')
-                          }
-                          title={
-                            serverHealth?.geminiConfigured === false
-                              ? 'GEMINI_API_KEY secret is required on backend'
-                              : undefined
-                          }
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
-                        >
-                          {video.status === 'completed' ? (
-                            <>
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              <span>Regenerate</span>
-                            </>
-                          ) : (
-                            <>
-                              <Sparkles className="w-3.5 h-3.5" />
-                              <span>Generate AI Clips</span>
-                            </>
-                          )}
-                        </button>
+                      {(video.status === 'ready' || video.status === 'completed') && !activeAutoJob && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={!canGenerate}
+                            onClick={() => void handleRunAutoPipeline(video)}
+                            title="Run 11-stage autonomous Shorts pipeline and publish directly to YouTube"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+                          >
+                            <Rocket className="w-3.5 h-3.5" />
+                            <span>Auto-Publish</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={!canGenerate}
+                            onClick={() =>
+                              void handleGenerateHighlights(video, video.status === 'completed')
+                            }
+                            title={
+                              serverHealth?.geminiConfigured === false
+                                ? 'GEMINI_API_KEY secret is required on backend'
+                                : undefined
+                            }
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+                          >
+                            {video.status === 'completed' ? (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>Regenerate</span>
+                              </>
+                            ) : (
+                              <>
+                                <Sparkles className="w-3.5 h-3.5" />
+                                <span>Clips Only</span>
+                              </>
+                            )}
+                          </button>
+                        </>
                       )}
 
-                      {video.status === 'processing' && (
+                      {(video.status === 'processing' || activeAutoJob) && (
                         <Link
                           to="/processing"
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-400 hover:text-blue-300"
                         >
                           <Scissors className="w-3.5 h-3.5" />
-                          <span>View Queue</span>
+                          <span>View Pipeline</span>
                         </Link>
                       )}
                     </div>

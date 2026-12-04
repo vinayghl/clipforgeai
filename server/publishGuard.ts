@@ -1,0 +1,384 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { isValidId } from './auth.ts';
+import type { SubtitlePreset } from './media.ts';
+import type { YouTubePrivacyStatus } from './youtubeApi.ts';
+
+export type PublishFrequencyMode = 'immediate' | 'spaced' | 'daily_slots';
+
+export interface ServerAutomationSettings {
+  uid: string;
+  autoProcessOnUpload: boolean;
+  autoPublishEnabled: boolean;
+  maxClipsPerVideo: number;
+  minQualityScore: number;
+  minClipDuration: number;
+  maxClipDuration: number;
+  publishFrequency: PublishFrequencyMode;
+  dailyLimit: number;
+  uploadSpacingMinutes: number;
+  defaultVisibility: YouTubePrivacyStatus;
+  autoMetadataEnabled: boolean;
+  backgroundMusicEnabled: boolean;
+  defaultMusicTrackId: string;
+  defaultSubtitleStyle: SubtitlePreset;
+  timezone: string;
+  preferredSlots: string[];
+  updatedAt: string;
+}
+
+export interface PublishedClipRecord {
+  clipId: string;
+  sourceKey: string;
+  youtubeVideoId: string;
+  watchUrl: string;
+  publishedAtMs: number;
+}
+
+interface PublishHistoryState {
+  uid: string;
+  records: PublishedClipRecord[];
+}
+
+const SETTINGS_DIR = path.resolve(process.cwd(), './data/automation_settings');
+const HISTORY_DIR = path.resolve(process.cwd(), './data/publish_history');
+
+function confineUserJsonFile(dir: string, uid: string): string {
+  if (!isValidId(uid)) {
+    throw new Error('Invalid uid.');
+  }
+  const resolved = path.resolve(dir, `${uid}.json`);
+  if (!resolved.startsWith(dir + path.sep)) {
+    throw new Error('Path traversal rejected.');
+  }
+  return resolved;
+}
+
+export function defaultAutomationSettings(uid: string): ServerAutomationSettings {
+  return {
+    uid,
+    autoProcessOnUpload: true,
+    autoPublishEnabled: true,
+    maxClipsPerVideo: 5,
+    minQualityScore: 65,
+    minClipDuration: 30,
+    maxClipDuration: 60,
+    publishFrequency: 'immediate',
+    dailyLimit: 5,
+    uploadSpacingMinutes: 0,
+    defaultVisibility: 'public',
+    autoMetadataEnabled: true,
+    backgroundMusicEnabled: false,
+    defaultMusicTrackId: '',
+    defaultSubtitleStyle: 'creator',
+    timezone: 'Asia/Kolkata',
+    preferredSlots: ['09:00', '14:00', '19:30'],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function getAutomationSettings(uid: string): Promise<ServerAutomationSettings> {
+  const filePath = confineUserJsonFile(SETTINGS_DIR, uid);
+  if (!fs.existsSync(filePath)) {
+    return defaultAutomationSettings(uid);
+  }
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<ServerAutomationSettings>;
+    return {
+      ...defaultAutomationSettings(uid),
+      ...parsed,
+      uid,
+    };
+  } catch {
+    return defaultAutomationSettings(uid);
+  }
+}
+
+export async function saveAutomationSettings(
+  uid: string,
+  patch: Partial<ServerAutomationSettings>
+): Promise<ServerAutomationSettings> {
+  const current = await getAutomationSettings(uid);
+  const minDur = Math.min(
+    55,
+    Math.max(15, Math.round(Number(patch.minClipDuration ?? current.minClipDuration)))
+  );
+  const maxDur = Math.min(
+    60,
+    Math.max(minDur + 5, Math.round(Number(patch.maxClipDuration ?? current.maxClipDuration)))
+  );
+
+  const freq: PublishFrequencyMode =
+    patch.publishFrequency === 'spaced' || patch.publishFrequency === 'daily_slots'
+      ? patch.publishFrequency
+      : patch.publishFrequency === 'immediate'
+        ? 'immediate'
+        : current.publishFrequency;
+
+  const vis: YouTubePrivacyStatus =
+    patch.defaultVisibility === 'private' || patch.defaultVisibility === 'unlisted'
+      ? patch.defaultVisibility
+      : patch.defaultVisibility === 'public'
+        ? 'public'
+        : current.defaultVisibility;
+
+  const subStyle: SubtitlePreset =
+    patch.defaultSubtitleStyle === 'creator' || patch.defaultSubtitleStyle === 'minimal'
+      ? patch.defaultSubtitleStyle
+      : patch.defaultSubtitleStyle === 'clean'
+        ? 'clean'
+        : current.defaultSubtitleStyle;
+
+  const next: ServerAutomationSettings = {
+    ...current,
+    autoProcessOnUpload:
+      typeof patch.autoProcessOnUpload === 'boolean'
+        ? patch.autoProcessOnUpload
+        : current.autoProcessOnUpload,
+    autoPublishEnabled:
+      typeof patch.autoPublishEnabled === 'boolean'
+        ? patch.autoPublishEnabled
+        : current.autoPublishEnabled,
+    maxClipsPerVideo: Math.min(
+      12,
+      Math.max(1, Math.round(Number(patch.maxClipsPerVideo ?? current.maxClipsPerVideo)))
+    ),
+    minQualityScore: Math.min(
+      100,
+      Math.max(1, Math.round(Number(patch.minQualityScore ?? current.minQualityScore)))
+    ),
+    minClipDuration: minDur,
+    maxClipDuration: maxDur,
+    publishFrequency: freq,
+    dailyLimit: Math.min(25, Math.max(1, Math.round(Number(patch.dailyLimit ?? current.dailyLimit)))),
+    uploadSpacingMinutes: Math.min(
+      1440,
+      Math.max(0, Math.round(Number(patch.uploadSpacingMinutes ?? current.uploadSpacingMinutes)))
+    ),
+    defaultVisibility: vis,
+    autoMetadataEnabled:
+      typeof patch.autoMetadataEnabled === 'boolean'
+        ? patch.autoMetadataEnabled
+        : current.autoMetadataEnabled,
+    backgroundMusicEnabled:
+      typeof patch.backgroundMusicEnabled === 'boolean'
+        ? patch.backgroundMusicEnabled
+        : current.backgroundMusicEnabled,
+    defaultMusicTrackId:
+      typeof patch.defaultMusicTrackId === 'string' && (!patch.defaultMusicTrackId || isValidId(patch.defaultMusicTrackId))
+        ? patch.defaultMusicTrackId.trim()
+        : current.defaultMusicTrackId,
+    defaultSubtitleStyle: subStyle,
+    timezone:
+      typeof patch.timezone === 'string' && patch.timezone.trim()
+        ? patch.timezone.trim().slice(0, 64)
+        : current.timezone,
+    preferredSlots: Array.isArray(patch.preferredSlots)
+      ? patch.preferredSlots.map((s) => String(s).trim().slice(0, 16)).filter(Boolean).slice(0, 12)
+      : current.preferredSlots,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await fsp.mkdir(SETTINGS_DIR, { recursive: true });
+  const filePath = confineUserJsonFile(SETTINGS_DIR, uid);
+  await fsp.writeFile(filePath, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+async function readPublishHistory(uid: string): Promise<PublishHistoryState> {
+  const filePath = confineUserJsonFile(HISTORY_DIR, uid);
+  if (!fs.existsSync(filePath)) {
+    return { uid, records: [] };
+  }
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as PublishHistoryState;
+    return { uid, records: Array.isArray(parsed.records) ? parsed.records : [] };
+  } catch {
+    return { uid, records: [] };
+  }
+}
+
+async function writePublishHistory(state: PublishHistoryState): Promise<void> {
+  await fsp.mkdir(HISTORY_DIR, { recursive: true });
+  const filePath = confineUserJsonFile(HISTORY_DIR, state.uid);
+  await fsp.writeFile(filePath, JSON.stringify(state, null, 2), 'utf8');
+}
+
+export async function findDuplicatePublishedClip(
+  uid: string,
+  clipId: string,
+  sourceKey: string
+): Promise<PublishedClipRecord | null> {
+  const history = await readPublishHistory(uid);
+  return (
+    history.records.find(
+      (r) => r.clipId === clipId || (sourceKey && r.sourceKey === sourceKey)
+    ) ?? null
+  );
+}
+
+export async function recordPublishedClip(
+  uid: string,
+  record: PublishedClipRecord
+): Promise<void> {
+  const history = await readPublishHistory(uid);
+  if (history.records.some((r) => r.clipId === record.clipId)) {
+    return;
+  }
+  history.records.unshift(record);
+  if (history.records.length > 500) {
+    history.records = history.records.slice(0, 500);
+  }
+  await writePublishHistory(history);
+}
+
+export async function evaluatePublishEligibility(
+  uid: string,
+  settings: ServerAutomationSettings
+): Promise<{
+  eligibleNow: boolean;
+  reason?: string;
+  nextEligibleIso?: string;
+}> {
+  if (!settings.autoPublishEnabled) {
+    return { eligibleNow: false, reason: 'Automatic publishing is turned OFF.' };
+  }
+
+  const history = await readPublishHistory(uid);
+  const nowMs = Date.now();
+
+  const dayStart = new Date(nowMs);
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const dayStartMs = dayStart.getTime();
+  const publishedToday = history.records.filter((r) => r.publishedAtMs >= dayStartMs).length;
+
+  if (publishedToday >= settings.dailyLimit) {
+    const tomorrow = new Date(dayStartMs + 24 * 60 * 60 * 1000 + 5 * 60 * 1000);
+    return {
+      eligibleNow: false,
+      reason: `Daily limit of ${settings.dailyLimit} Shorts reached; queued for next day.`,
+      nextEligibleIso: tomorrow.toISOString(),
+    };
+  }
+
+  if (settings.publishFrequency === 'daily_slots') {
+    const slotMs = computeNextPreferredSlotMs(
+      settings.preferredSlots,
+      settings.timezone,
+      nowMs + 60_000
+    );
+    return {
+      eligibleNow: false,
+      reason: 'Scheduled for next preferred daily publication slot.',
+      nextEligibleIso: new Date(slotMs).toISOString(),
+    };
+  }
+
+  const spacingMinutes =
+    settings.publishFrequency === 'spaced'
+      ? Math.max(5, settings.uploadSpacingMinutes || 60)
+      : settings.uploadSpacingMinutes;
+
+  if (spacingMinutes > 0 && history.records.length > 0) {
+    const latestMs = history.records[0].publishedAtMs;
+    const minNextMs = latestMs + spacingMinutes * 60_000;
+    if (nowMs < minNextMs) {
+      return {
+        eligibleNow: false,
+        reason: `Waiting ${spacingMinutes}m upload spacing interval before next YouTube Short.`,
+        nextEligibleIso: new Date(minNextMs).toISOString(),
+      };
+    }
+  }
+
+  return { eligibleNow: true };
+}
+
+function computeNextPreferredSlotMs(slots: string[], timeZone: string, afterMs: number): number {
+  const validSlots = slots
+    .map((s) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
+      if (!m) return null;
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+      return { h, min };
+    })
+    .filter((v): v is { h: number; min: number } => Boolean(v))
+    .sort((a, b) => a.h * 60 + a.min - (b.h * 60 + b.min));
+
+  if (validSlots.length === 0) {
+    return afterMs + 60 * 60 * 1000;
+  }
+
+  // Approximate local offset using Intl.DateTimeFormat
+  const getParts = (ms: number) => {
+    try {
+      const fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      });
+      const map = new Map(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+      return {
+        hour: Number(map.get('hour') ?? 0),
+        minute: Number(map.get('minute') ?? 0),
+      };
+    } catch {
+      const d = new Date(ms);
+      return { hour: d.getUTCHours(), minute: d.getUTCMinutes() };
+    }
+  };
+
+  // Scan forward in 15-minute increments up to 48 hours to find first slot >= afterMs
+  for (let offsetMin = 1; offsetMin <= 48 * 60; offsetMin += 1) {
+    const candidateMs = afterMs + offsetMin * 60_000;
+    const p = getParts(candidateMs);
+    if (validSlots.some((s) => s.h === p.hour && s.min === p.minute)) {
+      return candidateMs;
+    }
+  }
+  return afterMs + 60 * 60 * 1000;
+}
+
+export async function findFirstAvailableMusicTrack(
+  uid: string,
+  preferredTrackId?: string
+): Promise<string | null> {
+  if (!isValidId(uid)) return null;
+  const musicRoot = path.resolve(process.cwd(), process.env.MUSIC_DIR || './music');
+  const userMusicDir = path.resolve(musicRoot, uid);
+  if (!userMusicDir.startsWith(musicRoot + path.sep) || !fs.existsSync(userMusicDir)) {
+    return null;
+  }
+
+  if (preferredTrackId && isValidId(preferredTrackId)) {
+    const preferredDir = path.resolve(userMusicDir, preferredTrackId);
+    if (preferredDir.startsWith(userMusicDir + path.sep) && fs.existsSync(preferredDir)) {
+      const files = await fsp.readdir(preferredDir);
+      const match = files.find((f) => !f.startsWith('.'));
+      if (match) return path.resolve(preferredDir, match);
+    }
+  }
+
+  const trackDirs = await fsp.readdir(userMusicDir);
+  for (const trackId of trackDirs) {
+    if (!isValidId(trackId)) continue;
+    const trackDir = path.resolve(userMusicDir, trackId);
+    const stat = await fsp.stat(trackDir).catch(() => null);
+    if (!stat?.isDirectory()) continue;
+    const files = await fsp.readdir(trackDir);
+    const audioFile = files.find((f) => !f.startsWith('.'));
+    if (audioFile) {
+      return path.resolve(trackDir, audioFile);
+    }
+  }
+  return null;
+}

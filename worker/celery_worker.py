@@ -1,4 +1,6 @@
 import os
+import tempfile
+import uuid
 from pathlib import Path
 from celery import Celery
 
@@ -24,3 +26,77 @@ def inspect_uploaded_video_task(self, file_path: str) -> dict:
     if not target.exists():
         raise FileNotFoundError(f"Video file missing: {file_path}")
     return dict(probe_video_file(target))
+
+
+@celery_app.task(bind=True, max_retries=3, default_retry_delay=30)
+def edit_and_publish_clip_task(
+    self,
+    uid: str,
+    video_path: str,
+    clip_spec: dict,
+    cues: list[dict],
+    has_audio: bool,
+    auto_publish: bool = True,
+) -> dict:
+    from backend.app.services.highlight_pipeline import (
+        cut_highlight_clip,
+        generate_word_highlighted_ass,
+    )
+
+    clip_id = clip_spec.get("clipId") or f"clip_{uuid.uuid4().hex}"
+    out_dir = Path(os.getenv("PROCESSED_DIR", "./processed")) / uid
+    out_mp4 = out_dir / f"{clip_id}.mp4"
+    out_ass = out_dir / f"{clip_id}.ass"
+
+    if cues:
+        generate_word_highlighted_ass(out_ass, cues)
+
+    cut_highlight_clip(
+        video_path=Path(video_path),
+        output_clip_path=out_mp4,
+        start_time=float(clip_spec["startTime"]),
+        duration=float(clip_spec["duration"]),
+        has_audio=has_audio,
+        ass_path=out_ass if cues else None,
+    )
+
+    return {
+        "clipId": clip_id,
+        "status": "PUBLISHED_READY" if auto_publish else "EDITING AND RENDERING",
+        "filePath": f"/processed/{uid}/{clip_id}.mp4",
+    }
+
+
+@celery_app.task(bind=True, max_retries=2, default_retry_delay=30)
+def run_autonomous_video_pipeline_task(
+    self,
+    uid: str,
+    video_id: str,
+    file_path: str,
+    max_clips: int = 5,
+    auto_publish: bool = True,
+) -> dict:
+    from backend.app.services.ffprobe import probe_video_file
+    from backend.app.services.highlight_pipeline import (
+        extract_audio_mp3,
+        transcribe_with_whisper,
+    )
+
+    target = Path(file_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Video file missing: {file_path}")
+
+    meta = probe_video_file(target)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        audio_path = Path(tmpdir) / f"{video_id}.mp3"
+        extract_audio_mp3(target, audio_path)
+        segments = transcribe_with_whisper(audio_path)
+
+    return {
+        "videoId": video_id,
+        "duration": meta.get("duration", 0),
+        "transcriptSegments": len(segments),
+        "maxClips": max_clips,
+        "autoPublish": auto_publish,
+        "stage": "FINDING HIGHLIGHTS",
+    }

@@ -27,6 +27,7 @@ def get_current_uid(credentials: HTTPAuthorizationCredentials = Depends(bearer_s
 async def upload_video(
     video: UploadFile = File(...),
     videoId: str | None = Form(default=None),
+    autoStart: bool = Form(default=True),
     uid: str = Depends(get_current_uid),
 ):
     ext = Path(video.filename or "").suffix.lower()
@@ -49,6 +50,18 @@ async def upload_video(
     safe_name = sanitize_filename(video.filename or "video.mp4")
     file_path = storage.save_video_from_temp(tmp_path, uid, resolved_video_id, safe_name)
 
+    celery_task_id = None
+    if autoStart:
+        try:
+            from worker.celery_worker import run_autonomous_video_pipeline_task
+
+            disk_file = storage.find_user_video_file(uid, resolved_video_id)
+            if disk_file:
+                async_res = run_autonomous_video_pipeline_task.delay(uid, resolved_video_id, str(disk_file))
+                celery_task_id = async_res.id
+        except Exception:
+            celery_task_id = None
+
     return {
         "videoId": resolved_video_id,
         "filename": safe_name,
@@ -57,6 +70,7 @@ async def upload_video(
         "fileSize": total_bytes,
         "filePath": file_path,
         "storageProvider": storage.kind,
+        "autoPipelineJobId": celery_task_id,
     }
 
 

@@ -272,17 +272,51 @@ function escapeAssText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\{/g, '(').replace(/\}/g, ')').replace(/\r?\n/g, ' ');
 }
 
+function buildHighlightedAssPhrase(phrase: string, durationSec: number, preset: SubtitlePreset): string {
+  const words = phrase.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '';
+
+  const totalCs = Math.max(25, Math.round(durationSec * 100));
+  const totalChars = words.reduce((sum, w) => sum + Math.max(2, w.length), 0);
+  const emphasisColor = preset === 'minimal' ? '&H0060A5FA&' : '&H0000E5FF&';
+  const baseColor = '&H00FFFFFF&';
+
+  let usedCs = 0;
+  return words
+    .map((word, idx) => {
+      const share =
+        idx === words.length - 1
+          ? Math.max(8, totalCs - usedCs)
+          : Math.max(8, Math.round((Math.max(2, word.length) / totalChars) * totalCs));
+      usedCs += share;
+
+      const cleanAlpha = word.replace(/[^a-zA-Z0-9]/g, '');
+      const isImportant =
+        cleanAlpha.length >= 6 ||
+        /[0-9%$?!]/.test(word) ||
+        /^(never|always|secret|best|worst|stop|wait|why|how|must|first|million|free|real)$/i.test(cleanAlpha);
+
+      const escaped = escapeAssText(word);
+      if (isImportant) {
+        return `{\\kf${share}\\c${emphasisColor}\\b1}${escaped}{\\c${baseColor}\\b0}`;
+      }
+      return `{\\kf${share}}${escaped}`;
+    })
+    .join(' ');
+}
+
 export async function generateAssSubtitleFile(
   outputAssPath: string,
   cues: SubtitleCue[],
   preset: SubtitlePreset
 ): Promise<void> {
+  // PrimaryColour = active highlighted fill, SecondaryColour = upcoming base word colour
   const styleLine =
     preset === 'creator'
       ? 'Style: Default,DejaVu Sans,68,&H0000E5FF,&H00FFFFFF,&H00080A0D,&H80000000,1,0,0,0,100,100,0,0,1,4,2,2,70,70,320,1'
       : preset === 'minimal'
-        ? 'Style: Default,DejaVu Sans,46,&H00F8FAFC,&H00F8FAFC,&H00000000,&H990B0D10,0,0,0,0,100,100,0,0,3,14,0,2,80,80,220,1'
-        : 'Style: Default,DejaVu Sans,58,&H00FFFFFF,&H00FFFFFF,&H000B0D10,&H80000000,1,0,0,0,100,100,0,0,1,3,2,2,70,70,270,1';
+        ? 'Style: Default,DejaVu Sans,46,&H0060A5FA,&H00F8FAFC,&H00000000,&H990B0D10,0,0,0,0,100,100,0,0,3,14,0,2,80,80,220,1'
+        : 'Style: Default,DejaVu Sans,58,&H0000E5FF,&H00FFFFFF,&H000B0D10,&H80000000,1,0,0,0,100,100,0,0,1,3,2,2,70,70,270,1';
 
   const events: string[] = [];
   for (const cue of cues) {
@@ -294,8 +328,9 @@ export async function generateAssSubtitleFile(
     phrases.forEach((phrase, idx) => {
       const pStart = start + idx * step;
       const pEnd = Math.max(pStart + 0.35, idx === phrases.length - 1 ? end : start + (idx + 1) * step);
+      const formattedText = buildHighlightedAssPhrase(phrase, pEnd - pStart, preset);
       events.push(
-        `Dialogue: 0,${formatAssTimestamp(pStart)},${formatAssTimestamp(pEnd)},Default,,0,0,0,,${escapeAssText(phrase)}`
+        `Dialogue: 0,${formatAssTimestamp(pStart)},${formatAssTimestamp(pEnd)},Default,,0,0,0,,${formattedText}`
       );
     });
   }
@@ -321,6 +356,67 @@ export async function generateAssSubtitleFile(
   await fsp.writeFile(outputAssPath, assDoc, 'utf8');
 }
 
+export interface SmartFramingPlan {
+  framingMode: VerticalFramingMode;
+  cropXNormalized: number; // 0.0 left .. 0.5 center .. 1.0 right
+}
+
+export async function analyzeVideoFraming(
+  videoPath: string,
+  width: number,
+  height: number,
+  startTime: number,
+  duration: number
+): Promise<SmartFramingPlan> {
+  if (!width || !height || width <= height) {
+    return { framingMode: 'crop_center', cropXNormalized: 0.5 };
+  }
+
+  const aspect = width / height;
+  // Ultrawide / slide-heavy landscape videos (> 1.85:1) preserve full subjects with blurred backdrop
+  if (aspect >= 1.88) {
+    return { framingMode: 'blur_backdrop', cropXNormalized: 0.5 };
+  }
+
+  // Run lightweight FFmpeg cropdetect on a sample window to locate active non-letterboxed region
+  try {
+    const sampleDur = Math.min(8, Math.max(2, duration));
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      [
+        '-ss',
+        String(Math.max(0, startTime)),
+        '-t',
+        String(sampleDur),
+        '-i',
+        videoPath,
+        '-vf',
+        'fps=1,cropdetect=24:16:0',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }
+    );
+
+    const matches = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
+    if (matches.length > 0) {
+      const last = matches[matches.length - 1];
+      const cw = Number(last[1]);
+      const cx = Number(last[3]);
+      if (Number.isFinite(cw) && Number.isFinite(cx) && cw > 0 && cw < width * 0.96) {
+        const centerX = (cx + cw / 2) / width;
+        const clamped = Math.min(0.8, Math.max(0.2, centerX));
+        return { framingMode: 'crop_center', cropXNormalized: clamped };
+      }
+    }
+  } catch {
+    // Fallback cleanly to centered 9:16 crop
+  }
+
+  return { framingMode: 'crop_center', cropXNormalized: 0.5 };
+}
+
 function escapeFilterPath(filePath: string): string {
   return filePath
     .replace(/\\/g, '/')
@@ -337,6 +433,8 @@ export async function renderVerticalClipWithEffects(options: {
   duration: number;
   hasAudio: boolean;
   framingMode?: VerticalFramingMode;
+  cropXNormalized?: number;
+  enableNoiseReduction?: boolean;
   subtitleAssPath?: string | null;
   musicTrackPath?: string | null;
   musicVolume?: number;
@@ -344,15 +442,17 @@ export async function renderVerticalClipWithEffects(options: {
   const start = Math.max(0, Number(options.startTime) || 0);
   const duration = Math.max(1, Number(options.duration) || 30);
   const framingMode = options.framingMode ?? 'crop_center';
+  const cropRatio = Math.min(0.85, Math.max(0.15, Number(options.cropXNormalized ?? 0.5)));
   const hasMusic = Boolean(options.musicTrackPath);
-  const musicVol = Math.min(0.8, Math.max(0.02, Number(options.musicVolume ?? 0.2)));
+  const musicVol = Math.min(0.8, Math.max(0.02, Number(options.musicVolume ?? 0.18)));
+  const noiseReduce = options.enableNoiseReduction !== false;
 
   const args: string[] = ['-y', '-ss', String(start), '-t', String(duration), '-i', options.sourceVideoPath];
   if (options.musicTrackPath) {
     args.push('-stream_loop', '-1', '-t', String(duration), '-i', options.musicTrackPath);
   }
 
-  // Video filter graph -> true 1080x1920 9:16 output (+ optional burned-in ASS captions)
+  // Video filter graph -> true 1080x1920 9:16 output (+ smart crop & ASS subtitles)
   const filterParts: string[] = [];
   if (framingMode === 'blur_backdrop') {
     filterParts.push(
@@ -363,7 +463,7 @@ export async function renderVerticalClipWithEffects(options: {
     );
   } else {
     filterParts.push(
-      '[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v_framed]'
+      `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:(iw-1080)*${cropRatio.toFixed(3)}:(ih-1920)/2,setsar=1[v_framed]`
     );
   }
 
@@ -373,13 +473,14 @@ export async function renderVerticalClipWithEffects(options: {
     filterParts.push('[v_framed]null[v_out]');
   }
 
-  // Audio filter graph -> speech loudnorm + optional ducked background music with fade-in/out
+  // Audio filter graph -> highpass + optional afftdn noise reduction + speech loudnorm + optional ducked BGM
   const fadeOutStart = Math.max(0.2, duration - 1.0).toFixed(2);
+  const voiceCleanFilter = noiseReduce ? 'highpass=f=80,afftdn=nf=-22,' : '';
   let audioMapTarget: string | null = null;
 
   if (options.hasAudio && hasMusic) {
     filterParts.push(
-      '[0:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asplit=2[voice_main][voice_sc]',
+      `[0:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,${voiceCleanFilter}asplit=2[voice_main][voice_sc]`,
       `[1:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=${musicVol.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.9[bgm_faded]`,
       '[bgm_faded][voice_sc]sidechaincompress=threshold=0.025:ratio=6:attack=25:release=350[bgm_ducked]',
       '[voice_main][bgm_ducked]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[a_out]'
@@ -387,7 +488,7 @@ export async function renderVerticalClipWithEffects(options: {
     audioMapTarget = '[a_out]';
   } else if (options.hasAudio) {
     filterParts.push(
-      '[0:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11[a_out]'
+      `[0:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,${voiceCleanFilter}loudnorm=I=-14:TP=-1.5:LRA=11[a_out]`
     );
     audioMapTarget = '[a_out]';
   } else if (hasMusic) {
@@ -415,12 +516,30 @@ export async function renderVerticalClipWithEffects(options: {
     'yuv420p',
     '-r',
     '30',
+    '-vsync',
+    'cfr',
+    '-shortest',
     '-movflags',
     '+faststart',
     options.outputClipPath
   );
 
   await execFileAsync('ffmpeg', args, { timeout: 240000, maxBuffer: 8 * 1024 * 1024 });
+}
+
+export async function validateRenderedClipFile(clipPath: string): Promise<VideoProbeMetadata> {
+  const stat = await fsp.stat(clipPath);
+  if (stat.size < 10240) {
+    throw new Error('Rendered clip file failed validation (file too small).');
+  }
+  const probe = await probeVideoFile(clipPath);
+  if (probe.width !== 1080 || probe.height !== 1920) {
+    throw new Error(`Rendered clip dimensions invalid (${probe.width}x${probe.height}, expected 1080x1920).`);
+  }
+  if (probe.duration < 2) {
+    throw new Error('Rendered clip duration is too short for Shorts publishing.');
+  }
+  return probe;
 }
 
 export async function cutHighlightClip(
@@ -439,4 +558,5 @@ export async function cutHighlightClip(
     framingMode: 'crop_center',
   });
 }
+
 

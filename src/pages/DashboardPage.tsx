@@ -10,6 +10,7 @@ import {
   Scissors,
   Upload,
 } from 'lucide-react';
+import { AutoPipelineBoard } from '../components/AutoPipelineBoard';
 import { useStudioData } from '../hooks/useStudioData';
 import type { SourceVideo } from '../types/studio';
 import { VideoPreviewModal } from '../components/VideoPreviewModal';
@@ -21,25 +22,39 @@ export function DashboardPage() {
     clips,
     schedules,
     processingJobs,
+    autoPipelineJobs,
+    automationSettings,
     publishingLogs,
     youtubeAccounts,
     settings,
     dataLoading,
+    retryAutoJob,
   } = useStudioData();
   const [previewVideo, setPreviewVideo] = useState<SourceVideo | null>(null);
 
   const tz = settings?.timezone || 'Asia/Kolkata';
   const connectedChannel = youtubeAccounts.find((acc) => acc.status === 'connected');
 
-  // All KPI figures derived strictly from live Firestore records
   const totalUploadedVideos = sourceVideos.length;
-  const totalGeneratedClips = clips.length;
-  const publishedVideos = clips.filter((c) => c.publishingStatus === 'published').length;
-  const scheduledClips = schedules.filter((s) => s.status === 'scheduled').length;
+  const totalGeneratedClips = Math.max(
+    clips.length,
+    autoPipelineJobs.reduce((sum, j) => sum + j.clipsGeneratedCount, 0)
+  );
+  const publishedVideos = Math.max(
+    clips.filter((c) => c.publishingStatus === 'published').length,
+    autoPipelineJobs.reduce((sum, j) => sum + j.clipsPublishedCount, 0)
+  );
+  const scheduledClips =
+    schedules.filter((s) => s.status === 'scheduled').length +
+    autoPipelineJobs.reduce(
+      (sum, j) => sum + j.clips.filter((c) => c.status === 'waiting_schedule').length,
+      0
+    );
   const processingVideos =
-    sourceVideos.filter((v) => v.status === 'inspecting' || v.status === 'processing').length +
+    autoPipelineJobs.filter((j) => j.status === 'running' || j.status === 'queued').length +
     processingJobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
   const failedJobs =
+    autoPipelineJobs.filter((j) => j.status === 'failed').length +
     processingJobs.filter((j) => j.status === 'failed').length +
     sourceVideos.filter((v) => v.status === 'failed').length;
 
@@ -50,9 +65,9 @@ export function DashboardPage() {
   const kpis = [
     { label: 'Uploaded Videos', value: totalUploadedVideos, icon: Film, tone: 'text-white' },
     { label: 'Generated Clips', value: totalGeneratedClips, icon: Scissors, tone: 'text-white' },
-    { label: 'Published Videos', value: publishedVideos, icon: CheckCircle2, tone: 'text-emerald-400' },
-    { label: 'Scheduled Clips', value: scheduledClips, icon: CalendarClock, tone: 'text-blue-400' },
-    { label: 'Processing Jobs', value: processingVideos, icon: Clock, tone: 'text-amber-400' },
+    { label: 'Published Shorts', value: publishedVideos, icon: CheckCircle2, tone: 'text-emerald-400' },
+    { label: 'Queued / Scheduled', value: scheduledClips, icon: CalendarClock, tone: 'text-blue-400' },
+    { label: 'Active Pipelines', value: processingVideos, icon: Clock, tone: 'text-amber-400' },
     { label: 'Failed Jobs', value: failedJobs, icon: AlertTriangle, tone: failedJobs > 0 ? 'text-red-400' : 'text-slate-400' },
   ];
 
@@ -73,6 +88,10 @@ export function DashboardPage() {
               ) : (
                 <span className="text-slate-400 hover:text-white">Connect YouTube Channel</span>
               )}
+            </Link>{' '}
+            <span className="text-slate-600" aria-hidden="true">·</span>{' '}
+            <Link to="/settings" className="hover:underline text-slate-400 hover:text-white">
+              Auto-Publish: {automationSettings?.autoPublishEnabled !== false ? 'ON' : 'OFF'}
             </Link>
           </p>
         </div>
@@ -93,7 +112,7 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Live Firestore KPI Strip */}
+      {/* Live Firestore & Automation KPI Strip */}
       <section aria-label="Studio statistics">
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-px bg-white/[0.08] border border-white/[0.08] rounded-lg overflow-hidden">
           {kpis.map((kpi) => {
@@ -112,6 +131,24 @@ export function DashboardPage() {
           })}
         </div>
       </section>
+
+      {/* Live 11-Stage Autonomous Pipeline Tracker */}
+      {autoPipelineJobs.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Live Autonomous Pipeline</h3>
+            <Link to="/processing" className="text-xs text-blue-400 hover:text-blue-300 font-medium">
+              View Full Pipeline &amp; Logs
+            </Link>
+          </div>
+          <AutoPipelineBoard
+            jobs={autoPipelineJobs}
+            timeZone={tz}
+            onRetryJob={retryAutoJob}
+            compact
+          />
+        </section>
+      )}
 
       {/* Main Two-Column Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

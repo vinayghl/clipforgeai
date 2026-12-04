@@ -7,17 +7,26 @@ import { formatBytes } from '../utils/formatters';
 const ALLOWED_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.webm', '.m4v'];
 
 export function VideoUploadPage() {
-  const { serverHealth, activeUploads, startVideoUpload, cancelVideoUpload, dismissUploadItem } =
-    useStudioData();
+  const {
+    serverHealth,
+    activeUploads,
+    automationSettings,
+    autoPipelineJobs,
+    startVideoUpload,
+    cancelVideoUpload,
+    dismissUploadItem,
+  } = useStudioData();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [startingUpload, setStartingUpload] = useState(false);
+  const [autoStartEnabled, setAutoStartEnabled] = useState(true);
 
   const maxUploadMb = serverHealth?.maxUploadSizeMb ?? 2048;
   const maxUploadBytes = maxUploadMb * 1024 * 1024;
+  const effectiveAutoProcess = autoStartEnabled && (automationSettings?.autoProcessOnUpload ?? true);
 
   const validateAndSelect = (file: File | undefined) => {
     setValidationError(null);
@@ -68,7 +77,7 @@ export function VideoUploadPage() {
       fileInputRef.current.value = '';
     }
     try {
-      await startVideoUpload(fileToUpload);
+      await startVideoUpload(fileToUpload, { autoStart: autoStartEnabled });
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
@@ -78,13 +87,46 @@ export function VideoUploadPage() {
 
   return (
     <div className="space-y-8 max-w-4xl">
-      <div className="space-y-1">
-        <h2 className="font-display text-2xl font-semibold text-white tracking-tight">
-          Upload Source Video
-        </h2>
-        <p className="text-sm text-slate-400">
-          Upload a long-form video to server storage. Metadata inspection via FFprobe runs automatically in the background so you can keep navigating.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h2 className="font-display text-2xl font-semibold text-white tracking-tight">
+            Upload Source Video
+          </h2>
+          <p className="text-sm text-slate-400">
+            Upload once — ClipForge AI automatically transcribes speech, selects highlights, reframes to 9:16 1080×1920, burns highlighted subtitles, generates metadata, and publishes each Short to YouTube on the server even if you close this window.
+          </p>
+        </div>
+        <Link
+          to="/settings"
+          className="text-xs font-medium text-blue-400 hover:text-blue-300 whitespace-nowrap shrink-0"
+        >
+          Configure Automation Rules
+        </Link>
+      </div>
+
+      {/* Mode Summary Bar */}
+      <div className="bg-[#12151B] border border-white/[0.08] rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-0.5 text-xs">
+          <p className="font-medium text-white">
+            {effectiveAutoProcess
+              ? 'Full Auto-Pipeline Enabled (Upload → AI Clips → Subtitles → YouTube Publishing)'
+              : 'Manual Inspect-Only Mode'}
+          </p>
+          <p className="text-slate-400">
+            Max {automationSettings?.maxClipsPerVideo ?? 5} clips ·{' '}
+            {automationSettings?.minClipDuration ?? 30}–{automationSettings?.maxClipDuration ?? 60}s ·{' '}
+            Auto-publish: {automationSettings?.autoPublishEnabled !== false ? `ON (${automationSettings?.defaultVisibility ?? 'public'})` : 'OFF'}
+          </p>
+        </div>
+        <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+          <input
+            type="checkbox"
+            checked={autoStartEnabled}
+            onChange={(e) => setAutoStartEnabled(e.target.checked)}
+            className="rounded border-white/20 bg-[#0B0D10] text-blue-600 focus:ring-blue-500"
+          />
+          <span>Auto-run full Shorts pipeline after upload</span>
+        </label>
       </div>
 
       {/* Drag and Drop Area */}
@@ -123,7 +165,7 @@ export function VideoUploadPage() {
           </div>
           <div className="space-y-1">
             <p className="text-sm font-medium text-white">
-              Drag and drop your video file here
+              Drag and drop your long-form video here
             </p>
             <p className="text-xs text-slate-400">
               Supports MP4, MOV, MKV, WEBM, M4V up to{' '}
@@ -179,7 +221,11 @@ export function VideoUploadPage() {
               onClick={() => void handleStartUpload()}
               className="px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-md transition-colors"
             >
-              {startingUpload ? 'Starting...' : 'Start Upload'}
+              {startingUpload
+                ? 'Starting...'
+                : effectiveAutoProcess
+                  ? 'Upload & Start Auto-Pipeline'
+                  : 'Upload Video'}
             </button>
           </div>
         </div>
@@ -188,81 +234,95 @@ export function VideoUploadPage() {
       {/* Active & Recent Upload Transfers */}
       {activeUploads.length > 0 && (
         <section className="bg-[#12151B] border border-white/[0.08] rounded-lg overflow-hidden">
-          <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+          <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-4">
             <h3 className="text-sm font-semibold text-white">Upload Queue</h3>
-            <Link to="/library" className="text-xs text-blue-400 hover:text-blue-300 font-medium">
-              Go to Video Library
-            </Link>
+            <div className="flex items-center gap-4">
+              <Link to="/processing" className="text-xs text-blue-400 hover:text-blue-300 font-medium">
+                Live Pipeline Status
+              </Link>
+              <Link to="/library" className="text-xs text-slate-300 hover:text-white font-medium">
+                Video Library
+              </Link>
+            </div>
           </div>
           <div className="divide-y divide-white/[0.06]">
-            {activeUploads.map((item) => (
-              <div key={item.videoId} className="p-5 space-y-3">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-white truncate">{item.filename}</p>
-                    <p className="text-xs text-slate-400 font-mono-tabular mt-0.5">
-                      {formatBytes(item.uploadedBytes)} / {formatBytes(item.fileSize)} ·{' '}
-                      {item.phase === 'uploading' && 'Uploading to server'}
-                      {item.phase === 'inspecting' && 'Extracting metadata & preview frame'}
-                      {item.phase === 'ready' && 'Ready in Video Library'}
-                      {item.phase === 'cancelled' && 'Cancelled'}
-                      {item.phase === 'failed' && 'Failed'}
-                    </p>
+            {activeUploads.map((item) => {
+              const autoJob = autoPipelineJobs.find((j) => j.sourceVideoId === item.videoId);
+              return (
+                <div key={item.videoId} className="p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white truncate">{item.filename}</p>
+                      <p className="text-xs text-slate-400 font-mono-tabular mt-0.5">
+                        {formatBytes(item.uploadedBytes)} / {formatBytes(item.fileSize)} ·{' '}
+                        {item.phase === 'uploading' && 'Uploading to server'}
+                        {item.phase === 'inspecting' && 'Extracting metadata & preview frame'}
+                        {item.phase === 'ready' &&
+                          (autoJob
+                            ? `Server Pipeline: ${autoJob.stage} (${autoJob.progress}%)`
+                            : 'Ready in Video Library')}
+                        {item.phase === 'cancelled' && 'Cancelled'}
+                        {item.phase === 'failed' && 'Failed'}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      {item.phase === 'uploading' && (
+                        <button
+                          type="button"
+                          onClick={() => cancelVideoUpload(item.videoId)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-400 hover:text-red-300 bg-red-500/10 border border-red-500/20 rounded-md transition-colors"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Cancel Upload</span>
+                        </button>
+                      )}
+                      {item.phase === 'inspecting' && (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-blue-400">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Inspecting</span>
+                        </span>
+                      )}
+                      {item.phase === 'ready' && (
+                        <Link
+                          to="/processing"
+                          className="inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{autoJob ? 'Track Live Pipeline' : 'Complete'}</span>
+                        </Link>
+                      )}
+                      {(item.phase === 'ready' || item.phase === 'failed' || item.phase === 'cancelled') && (
+                        <button
+                          type="button"
+                          onClick={() => dismissUploadItem(item.videoId)}
+                          className="text-xs text-slate-400 hover:text-white"
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
-                    {item.phase === 'uploading' && (
-                      <button
-                        type="button"
-                        onClick={() => cancelVideoUpload(item.videoId)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-400 hover:text-red-300 bg-red-500/10 border border-red-500/20 rounded-md transition-colors"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>Cancel Upload</span>
-                      </button>
-                    )}
-                    {item.phase === 'inspecting' && (
-                      <span className="inline-flex items-center gap-1.5 text-xs text-blue-400">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Inspecting</span>
-                      </span>
-                    )}
-                    {item.phase === 'ready' && (
-                      <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Complete</span>
-                      </span>
-                    )}
-                    {(item.phase === 'ready' || item.phase === 'failed' || item.phase === 'cancelled') && (
-                      <button
-                        type="button"
-                        onClick={() => dismissUploadItem(item.videoId)}
-                        className="text-xs text-slate-400 hover:text-white"
-                      >
-                        Dismiss
-                      </button>
-                    )}
+                  <div className="w-full h-1.5 bg-white/[0.07] rounded-full overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-150 ${
+                        item.phase === 'failed' || item.phase === 'cancelled'
+                          ? 'bg-red-500'
+                          : item.phase === 'ready'
+                            ? 'bg-emerald-500'
+                            : 'bg-blue-500'
+                      }`}
+                      style={{ width: `${item.progress}%` }}
+                    />
                   </div>
-                </div>
 
-                <div className="w-full h-1.5 bg-white/[0.07] rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-150 ${
-                      item.phase === 'failed' || item.phase === 'cancelled'
-                        ? 'bg-red-500'
-                        : item.phase === 'ready'
-                          ? 'bg-emerald-500'
-                          : 'bg-blue-500'
-                    }`}
-                    style={{ width: `${item.progress}%` }}
-                  />
+                  {item.errorMessage && (
+                    <p className="text-xs text-red-400">{item.errorMessage}</p>
+                  )}
                 </div>
-
-                {item.errorMessage && (
-                  <p className="text-xs text-red-400">{item.errorMessage}</p>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

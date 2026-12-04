@@ -1,5 +1,7 @@
 import { auth } from './firebase';
 import type {
+  AutomationSettings,
+  AutoPipelineJob,
   SubtitleStyle,
   VerticalFramingMode,
   YouTubePrivacyStatus,
@@ -28,6 +30,7 @@ export interface UploadVideoResponse {
   filePath: string;
   storageProvider: 'local' | 's3';
   mediaToken: string;
+  autoPipelineJobId?: string;
 }
 
 export interface InspectVideoResponse {
@@ -67,7 +70,8 @@ export interface UploadTaskHandle {
 export function uploadVideoWithProgress(
   file: File,
   videoId: string,
-  onProgress: (loadedBytes: number, totalBytes: number, percent: number) => void
+  onProgress: (loadedBytes: number, totalBytes: number, percent: number) => void,
+  options?: { autoStart?: boolean }
 ): UploadTaskHandle {
   const xhr = new XMLHttpRequest();
 
@@ -108,6 +112,7 @@ export function uploadVideoWithProgress(
 
       const formData = new FormData();
       formData.append('videoId', videoId);
+      formData.append('autoStart', options?.autoStart === false ? 'false' : 'true');
       formData.append('video', file);
       xhr.send(formData);
     });
@@ -706,5 +711,82 @@ export async function fetchYouTubeLiveAnalytics(
   }
   return data;
 }
+
+export async function fetchAutomationSettings(): Promise<AutomationSettings> {
+  const authorization = await getAuthHeader();
+  const res = await fetch('/api/automation/settings', {
+    headers: { Authorization: authorization },
+  });
+  const data = (await res.json()) as AutomationSettings & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to fetch automation settings.');
+  }
+  return data;
+}
+
+export async function updateAutomationSettings(
+  patch: Partial<AutomationSettings>
+): Promise<AutomationSettings> {
+  const authorization = await getAuthHeader();
+  const res = await fetch('/api/automation/settings', {
+    method: 'PUT',
+    headers: {
+      Authorization: authorization,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(patch),
+  });
+  const data = (await res.json()) as AutomationSettings & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to save automation settings.');
+  }
+  return data;
+}
+
+export async function fetchAutomationJobs(): Promise<AutoPipelineJob[]> {
+  const authorization = await getAuthHeader();
+  const res = await fetch('/api/automation/jobs', {
+    headers: { Authorization: authorization },
+  });
+  const data = (await res.json()) as { jobs?: AutoPipelineJob[]; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to load automation pipeline status.');
+  }
+  return Array.isArray(data.jobs) ? data.jobs : [];
+}
+
+export async function startAutomationPipelineForVideo(
+  videoId: string,
+  originalName?: string
+): Promise<AutoPipelineJob> {
+  const authorization = await getAuthHeader();
+  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(videoId)}/start`, {
+    method: 'POST',
+    headers: {
+      Authorization: authorization,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ originalName }),
+  });
+  const data = (await res.json()) as AutoPipelineJob & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to start autonomous pipeline.');
+  }
+  return data;
+}
+
+export async function retryAutomationPipelineJob(jobId: string): Promise<AutoPipelineJob> {
+  const authorization = await getAuthHeader();
+  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST',
+    headers: { Authorization: authorization },
+  });
+  const data = (await res.json()) as AutoPipelineJob & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to retry automation pipeline job.');
+  }
+  return data;
+}
+
 
 

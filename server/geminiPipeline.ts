@@ -249,14 +249,21 @@ export async function detectHighlightsFromTranscript(input: {
   videoDuration: number;
   markers: MediaBoundaryMarkers;
   maxClips?: number;
+  minDuration?: number;
+  maxDuration?: number;
+  minQualityScore?: number;
 }): Promise<DetectedHighlight[]> {
   assertGeminiKey();
 
   const { segments, videoDuration, markers } = input;
-  const maxClips = input.maxClips ?? 6;
-  const isShortSource = videoDuration < 30;
-  const minDur = isShortSource ? Math.max(5, Math.floor(videoDuration * 0.6)) : 30;
-  const maxDur = isShortSource ? Math.max(minDur + 1, Math.floor(videoDuration)) : 60;
+  const maxClips = Math.min(12, Math.max(1, input.maxClips ?? 6));
+  const requestedMin = Math.min(55, Math.max(15, Number(input.minDuration ?? 30)));
+  const requestedMax = Math.min(60, Math.max(requestedMin + 5, Number(input.maxDuration ?? 60)));
+  const minQualityScore = Math.min(100, Math.max(1, Number(input.minQualityScore ?? 60)));
+
+  const isShortSource = videoDuration < requestedMin;
+  const minDur = isShortSource ? Math.max(5, Math.floor(videoDuration * 0.6)) : requestedMin;
+  const maxDur = isShortSource ? Math.max(minDur + 1, Math.floor(videoDuration)) : requestedMax;
 
   if (segments.length === 0) {
     throw new Error(
@@ -334,25 +341,28 @@ export async function detectHighlightsFromTranscript(input: {
     let dur = end - start;
 
     if (!isShortSource) {
-      if (dur < 30) {
-        end = Math.min(videoDuration, start + 30);
+      if (dur < minDur) {
+        end = Math.min(videoDuration, start + minDur);
         dur = end - start;
-        if (dur < 30) {
-          start = Math.max(0, end - 30);
+        if (dur < minDur) {
+          start = Math.max(0, end - minDur);
           dur = end - start;
         }
-      } else if (dur > 60) {
-        end = start + 60;
-        dur = 60;
+      } else if (dur > maxDur) {
+        end = start + maxDur;
+        dur = maxDur;
       }
     }
 
     if (dur < 4) continue;
 
-    // Skip heavy overlap (>40%) with already accepted highlights
+    const score = Math.min(100, Math.max(1, Math.round(Number(item.highlightScore) || 75)));
+    if (score < minQualityScore) continue;
+
+    // Skip heavy overlap (>35%) with already accepted highlights
     const overlaps = sanitized.some((existing) => {
       const overlap = Math.min(existing.endTime, end) - Math.max(existing.startTime, start);
-      return overlap > dur * 0.4;
+      return overlap > dur * 0.35;
     });
     if (overlaps) continue;
 
@@ -362,7 +372,7 @@ export async function detectHighlightsFromTranscript(input: {
       duration: Math.round((end - start) * 10) / 10,
       title: String(item.title || 'Highlight Clip').trim().slice(0, 140),
       description: String(item.description || '').trim().slice(0, 900),
-      highlightScore: Math.min(100, Math.max(1, Math.round(Number(item.highlightScore) || 75))),
+      highlightScore: score,
       reason: String(item.reason || 'Strong conversational highlight').trim().slice(0, 480),
     });
 
@@ -370,7 +380,9 @@ export async function detectHighlightsFromTranscript(input: {
   }
 
   if (sanitized.length === 0) {
-    throw new Error('AI highlight analysis returned no valid non-overlapping clip intervals.');
+    throw new Error(
+      `No highlights met the minimum quality score (${minQualityScore}/100) with valid non-overlapping intervals.`
+    );
   }
 
   return sanitized.sort((a, b) => b.highlightScore - a.highlightScore);

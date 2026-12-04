@@ -30,6 +30,19 @@ import {
 import { generateYouTubeClipMetadata } from './server/geminiPipeline.ts';
 import { getHighlightJobSnapshot, startHighlightPipelineJob } from './server/jobs.ts';
 import {
+  deleteAutoPipelineJobsForVideo,
+  enqueueAutoPipelineForVideo,
+  getAutoPipelineJob,
+  initializeAutoPipelineEngine,
+  listAutoPipelineJobs,
+  retryAutoPipelineJob,
+} from './server/autoPipeline.ts';
+import {
+  getAutomationSettings,
+  recordPublishedClip,
+  saveAutomationSettings,
+} from './server/publishGuard.ts';
+import {
   deleteServerScheduleItem,
   listUserSchedules,
   startBackgroundScheduler,
@@ -142,6 +155,7 @@ async function startServer() {
   });
 
   startBackgroundScheduler(storage);
+  await initializeAutoPipelineEngine(storage);
 
   app.get('/api/health', (_req, res) => {
     const youtubeClientIdConfigured = Boolean(process.env.YOUTUBE_CLIENT_ID?.trim());
@@ -212,6 +226,19 @@ async function startServer() {
             safeFilename
           );
           const mediaToken = createMediaToken(req.user.uid, videoId, 7200);
+          const autoStartRequested = req.body?.autoStart !== 'false' && req.body?.autoStart !== false;
+          const autoSettings = await getAutomationSettings(req.user.uid);
+          let autoPipelineJobId: string | undefined;
+
+          if (autoStartRequested && autoSettings.autoProcessOnUpload) {
+            const autoJob = await enqueueAutoPipelineForVideo({
+              uid: req.user.uid,
+              sourceVideoId: videoId,
+              sourceVideoName: uploadedFile.originalname,
+              storage,
+            });
+            autoPipelineJobId = autoJob.jobId;
+          }
 
           res.status(201).json({
             videoId,
@@ -222,6 +249,7 @@ async function startServer() {
             filePath,
             storageProvider: storage.kind,
             mediaToken,
+            autoPipelineJobId,
           });
         } catch (saveErr) {
           await fsp.rm(uploadedFile.path, { force: true }).catch(() => undefined);
@@ -444,6 +472,7 @@ async function startServer() {
       }
 
       await storage.deleteVideoArtifacts(req.user.uid, videoId);
+      await deleteAutoPipelineJobsForVideo(req.user.uid, videoId);
       res.json({ deleted: true, videoId });
     }
   );
@@ -944,10 +973,107 @@ async function startServer() {
           privacyStatus,
           publishAtIso,
         });
+        await recordPublishedClip(req.user.uid, {
+          clipId,
+          sourceKey: clipId,
+          youtubeVideoId: result.youtubeVideoId,
+          watchUrl: result.watchUrl,
+          publishedAtMs: Date.now(),
+        });
         res.json(result);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'YouTube upload failed.';
         res.status(400).json({ error: message });
+      }
+    }
+  );
+
+  // Full Autonomous Video-to-YouTube-Shorts Pipeline & Settings APIs
+  app.get('/api/automation/settings', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const settings = await getAutomationSettings(req.user.uid);
+    res.json(settings);
+  });
+
+  app.put('/api/automation/settings', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const updated = await saveAutomationSettings(req.user.uid, req.body || {});
+    await updateUserScheduleSettings(req.user.uid, {
+      dailyLimit: updated.dailyLimit,
+      autoPublishPaused: !updated.autoPublishEnabled,
+    }).catch(() => undefined);
+    res.json(updated);
+  });
+
+  app.get('/api/automation/jobs', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const jobs = await listAutoPipelineJobs(req.user.uid);
+    res.json({ jobs });
+  });
+
+  app.get('/api/automation/jobs/:jobId', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const jobId = String(req.params.jobId || '');
+    if (!req.user || !isValidId(jobId)) {
+      res.status(400).json({ error: 'Invalid automation job ID.' });
+      return;
+    }
+    const job = await getAutoPipelineJob(req.user.uid, jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Automation job not found.' });
+      return;
+    }
+    res.json(job);
+  });
+
+  app.post(
+    '/api/automation/jobs/:videoId/start',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const videoId = String(req.params.videoId || '');
+      if (!req.user || !isValidId(videoId)) {
+        res.status(400).json({ error: 'Invalid video ID.' });
+        return;
+      }
+      const diskPath = await storage.findUserVideoFile(req.user.uid, videoId);
+      if (!diskPath) {
+        res.status(404).json({ error: 'Source video file not found on server storage.' });
+        return;
+      }
+      const job = await enqueueAutoPipelineForVideo({
+        uid: req.user.uid,
+        sourceVideoId: videoId,
+        sourceVideoName: typeof req.body?.originalName === 'string' && req.body.originalName.trim()
+          ? req.body.originalName.trim()
+          : path.basename(diskPath),
+        storage,
+      });
+      res.status(202).json(job);
+    }
+  );
+
+  app.post(
+    '/api/automation/jobs/:jobId/retry',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const jobId = String(req.params.jobId || '');
+      if (!req.user || !isValidId(jobId)) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+      try {
+        const retried = await retryAutoPipelineJob(req.user.uid, jobId, storage);
+        res.json(retried);
+      } catch (err) {
+        res.status(404).json({ error: err instanceof Error ? err.message : 'Unable to retry automation job.' });
       }
     }
   );
