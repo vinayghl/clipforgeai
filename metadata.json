@@ -1,0 +1,6 @@
+{
+  "name": "CLIPFORGE AI",
+  "description": "One video. Multiple clips. Zero repetitive work. AI-powered YouTube video repurposing and automatic publishing studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

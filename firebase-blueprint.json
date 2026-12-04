@@ -1,0 +1,646 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator profile and workspace ownership record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "YouTubeAccount": {
+      "title": "YouTubeAccount",
+      "description": "Connected YouTube channel metadata (OAuth tokens are stored exclusively on the backend).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "channelHandle": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "status": {
+          "type": "string",
+          "enum": ["connected", "disconnected", "token_expired"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "channelId", "channelTitle", "status", "createdAt", "updatedAt"]
+    },
+    "SourceVideo": {
+      "title": "SourceVideo",
+      "description": "Uploaded long-form source video metadata and storage reference (never stores binary data).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 100
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "fps": {
+          "type": "number"
+        },
+        "codec": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["uploaded", "inspecting", "ready", "processing", "completed", "failed"]
+        },
+        "totalClips": {
+          "type": "number"
+        },
+        "filePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "thumbnailPath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "storageProvider": {
+          "type": "string",
+          "enum": ["local", "s3"]
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "filename",
+        "originalName",
+        "mimeType",
+        "fileSize",
+        "duration",
+        "status",
+        "totalClips",
+        "filePath",
+        "storageProvider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProcessingJob": {
+      "title": "ProcessingJob",
+      "description": "Background pipeline task tracking upload inspection, transcription, highlight detection, and rendering.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceVideoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clipId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "upload_inspection",
+            "audio_extraction",
+            "transcription",
+            "highlight_detection",
+            "clip_rendering",
+            "youtube_upload"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "running", "completed", "failed", "cancelled"]
+        },
+        "progress": {
+          "type": "number"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-:]+$"
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "retryCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "sourceVideoId",
+        "stage",
+        "status",
+        "progress",
+        "idempotencyKey",
+        "retryCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Clip": {
+      "title": "Clip",
+      "description": "Generated 30-60s vertical clip metadata and processing/publishing states.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceVideoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "startTime": {
+          "type": "number"
+        },
+        "endTime": {
+          "type": "number"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "highlightScore": {
+          "type": "number"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "processing", "completed", "failed"]
+        },
+        "publishingStatus": {
+          "type": "string",
+          "enum": ["pending", "scheduled", "uploading", "published", "failed"]
+        },
+        "filePath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "thumbnailPath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "sourceVideoId",
+        "startTime",
+        "endTime",
+        "duration",
+        "title",
+        "highlightScore",
+        "status",
+        "publishingStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClipAsset": {
+      "title": "ClipAsset",
+      "description": "Derived media assets belonging to a generated clip (vertical render, subtitles, music mix, thumbnail).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clipId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assetType": {
+          "type": "string",
+          "enum": ["vertical_video", "subtitles", "mixed_audio", "thumbnail"]
+        },
+        "filePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "subtitleStyle": {
+          "type": "string",
+          "enum": ["clean", "creator", "minimal"]
+        },
+        "musicTrackId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "clipId", "assetType", "filePath", "createdAt"]
+    },
+    "ClipMetadata": {
+      "title": "ClipMetadata",
+      "description": "AI-generated YouTube publishing metadata for a clip.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clipId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "hashtags": {
+          "type": "array"
+        },
+        "keywords": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "clipId", "title", "description", "hashtags", "keywords", "createdAt", "updatedAt"]
+    },
+    "ScheduleEntry": {
+      "title": "ScheduleEntry",
+      "description": "Automatic YouTube publication schedule slot for a clip.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clipId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "youtubeAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "scheduledFor": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "publishing", "published", "paused", "cancelled", "failed"]
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "clipId", "scheduledFor", "timezone", "status", "createdAt", "updatedAt"]
+    },
+    "PublishingLog": {
+      "title": "PublishingLog",
+      "description": "Immutable activity and publishing audit log entry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clipId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "scheduleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["info", "success", "warning", "error"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "youtubeVideoId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "action", "status", "message", "createdAt"]
+    },
+    "MusicTrack": {
+      "title": "MusicTrack",
+      "description": "Licensed background music track available for clip mixing.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "mood": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "bpm": {
+          "type": "number"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "licenseType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "filePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "title", "artist", "mood", "bpm", "duration", "licenseType", "filePath", "createdAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User workspace preferences for publishing schedule, timezone, and default clip styling.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "dailyLimit": {
+          "type": "number"
+        },
+        "preferredSlots": {
+          "type": "array"
+        },
+        "autoPublishPaused": {
+          "type": "boolean"
+        },
+        "defaultSubtitleStyle": {
+          "type": "string",
+          "enum": ["clean", "creator", "minimal"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "timezone", "dailyLimit", "preferredSlots", "autoPublishPaused", "defaultSubtitleStyle", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile document containing PII."
+    },
+    "/youtube_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/YouTubeAccount" },
+      "description": "User-owned connected YouTube channels."
+    },
+    "/source_videos/{videoId}": {
+      "schema": { "$ref": "#/entities/SourceVideo" },
+      "description": "Uploaded source video metadata referencing backend disk/S3 files."
+    },
+    "/processing_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/ProcessingJob" },
+      "description": "Background job tracking records for videos and clips."
+    },
+    "/clips/{clipId}": {
+      "schema": { "$ref": "#/entities/Clip" },
+      "description": "Generated 30-60s vertical clips linked to source_videos."
+    },
+    "/clip_assets/{assetId}": {
+      "schema": { "$ref": "#/entities/ClipAsset" },
+      "description": "Rendered vertical MP4, subtitle, audio mix, and thumbnail assets."
+    },
+    "/metadata/{metadataId}": {
+      "schema": { "$ref": "#/entities/ClipMetadata" },
+      "description": "AI-generated YouTube titles, descriptions, hashtags, and keywords."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduleEntry" },
+      "description": "Scheduled automatic YouTube publication entries."
+    },
+    "/publishing_logs/{logId}": {
+      "schema": { "$ref": "#/entities/PublishingLog" },
+      "description": "Immutable publishing and upload activity logs."
+    },
+    "/music_library/{trackId}": {
+      "schema": { "$ref": "#/entities/MusicTrack" },
+      "description": "Licensed background music tracks owned by workspace users."
+    },
+    "/settings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Per-user studio and scheduler configuration."
+    }
+  }
+}

@@ -1,0 +1,1182 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useAuth } from './useAuth';
+import {
+  captureClipThumbnail,
+  deleteServerClip,
+  deleteServerMusicTrack,
+  deleteServerSchedule,
+  deleteServerVideo,
+  fetchHighlightJob,
+  fetchServerHealth,
+  fetchServerSchedules,
+  generateClipYouTubeMetadata,
+  inspectUploadedVideo,
+  processVideoHighlights,
+  publishClipToYouTube,
+  renderClipWithEffects,
+  setServerScheduleStatus,
+  signClipMediaAccess,
+  signMediaAccess,
+  signMusicMediaAccess,
+  updateServerScheduleSettings,
+  uploadMusicTrackFile,
+  uploadVideoWithProgress,
+  upsertServerSchedule,
+  type GeneratedYouTubeMetadata,
+  type PublishYouTubeResponse,
+  type RenderClipRequest,
+  type ServerHealthResponse,
+  type ServerScheduleState,
+  type TranscriptSegment,
+  type UploadTaskHandle,
+} from '../services/apiClient';
+import {
+  createClipAssetRecord,
+  createClipRecord,
+  createMusicTrackRecord,
+  createProcessingJobRecord,
+  createPublishingLog,
+  createScheduleRecord,
+  createSourceVideoRecord,
+  deleteClipRecord,
+  deleteMusicTrackRecord,
+  deleteProcessingJobRecord,
+  deleteScheduleRecord,
+  deleteSourceVideoRecord,
+  markSourceVideoCompleted,
+  markSourceVideoFailed,
+  markSourceVideoHighlightFallbackReady,
+  markSourceVideoProcessing,
+  retrySourceVideoInspection,
+  subscribeUserOwnedCollection,
+  subscribeUserSettings,
+  updateClipEditedDetails,
+  updateClipPublishingStatus,
+  updateProcessingJobRecord,
+  updateScheduleRecord,
+  updateSourceVideoInspection,
+  upsertClipMetadataRecord,
+} from '../services/firestoreService';
+import type {
+  ActiveUploadItem,
+  ClipAssetRecord,
+  ClipMetadataRecord,
+  ClipRecord,
+  MusicTrackRecord,
+  ProcessingJob,
+  PublishingLogRecord,
+  ScheduleRecord,
+  SourceVideo,
+  SubtitleStyle,
+  UserSettings,
+  YouTubeAccountRecord,
+  YouTubePrivacyStatus,
+} from '../types/studio';
+
+interface StudioDataContextValue {
+  sourceVideos: SourceVideo[];
+  processingJobs: ProcessingJob[];
+  clips: ClipRecord[];
+  clipAssets: ClipAssetRecord[];
+  clipMetadata: ClipMetadataRecord[];
+  schedules: ScheduleRecord[];
+  serverScheduleState: ServerScheduleState | null;
+  youtubeAccounts: YouTubeAccountRecord[];
+  publishingLogs: PublishingLogRecord[];
+  musicTracks: MusicTrackRecord[];
+  settings: UserSettings | null;
+  serverHealth: ServerHealthResponse | null;
+  dataLoading: boolean;
+  activeUploads: ActiveUploadItem[];
+  mediaTokens: Record<string, string>;
+  mediaVersions: Record<string, number>;
+  transcriptsByJob: Record<string, TranscriptSegment[]>;
+  startVideoUpload: (file: File) => Promise<void>;
+  cancelVideoUpload: (videoId: string) => void;
+  dismissUploadItem: (videoId: string) => void;
+  retryVideoInspection: (video: SourceVideo) => Promise<void>;
+  startHighlightGeneration: (video: SourceVideo, regenerate?: boolean) => Promise<void>;
+  deleteVideoAndArtifacts: (video: SourceVideo) => Promise<void>;
+  deleteClipAndArtifacts: (clip: ClipRecord) => Promise<void>;
+  ensureMediaToken: (videoId: string) => Promise<string>;
+  ensureClipMediaToken: (clipId: string) => Promise<string>;
+  ensureMusicMediaToken: (trackId: string) => Promise<string>;
+  renderEditedClip: (
+    clip: ClipRecord,
+    payload: RenderClipRequest & { title: string; description?: string }
+  ) => Promise<void>;
+  updateClipThumbnailFrame: (clip: ClipRecord, timestampSeconds: number) => Promise<void>;
+  generateAndSaveClipMetadata: (
+    clip: ClipRecord,
+    context?: { transcriptSnippet?: string }
+  ) => Promise<GeneratedYouTubeMetadata>;
+  saveClipMetadata: (
+    clipId: string,
+    payload: { title: string; description: string; hashtags: string[]; keywords: string[] }
+  ) => Promise<void>;
+  uploadMusicTrack: (
+    file: File,
+    details: { title: string; artist: string; mood: string; bpm: number; licenseType: string }
+  ) => Promise<void>;
+  deleteMusicTrack: (track: MusicTrackRecord) => Promise<void>;
+  publishClipImmediately: (
+    clip: ClipRecord,
+    payload: {
+      title: string;
+      description: string;
+      tags: string[];
+      privacyStatus: YouTubePrivacyStatus;
+    }
+  ) => Promise<PublishYouTubeResponse>;
+  scheduleClipForPublishing: (
+    clip: ClipRecord,
+    payload: {
+      title: string;
+      description: string;
+      tags: string[];
+      privacyStatus: YouTubePrivacyStatus;
+      scheduledFor: string;
+      timezone: string;
+    }
+  ) => Promise<void>;
+  toggleSchedulePause: (schedule: ScheduleRecord) => Promise<void>;
+  cancelOrDeleteSchedule: (schedule: ScheduleRecord) => Promise<void>;
+  syncSchedulerSettings: (dailyLimit: number, autoPublishPaused: boolean) => Promise<void>;
+  syncSchedulesWithServer: () => Promise<void>;
+}
+
+const StudioDataContext = createContext<StudioDataContextValue | null>(null);
+
+function generateSafeId(prefix: string): string {
+  const raw =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${raw}`;
+}
+
+export function StudioDataProvider({ children }: { children: React.ReactNode }) {
+  const { user, authReady } = useAuth();
+
+  const [sourceVideos, setSourceVideos] = useState<SourceVideo[]>([]);
+  const [processingJobs, setProcessingJobs] = useState<ProcessingJob[]>([]);
+  const [clips, setClips] = useState<ClipRecord[]>([]);
+  const [clipAssets, setClipAssets] = useState<ClipAssetRecord[]>([]);
+  const [clipMetadata, setClipMetadata] = useState<ClipMetadataRecord[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [serverScheduleState, setServerScheduleState] = useState<ServerScheduleState | null>(null);
+  const [youtubeAccounts, setYoutubeAccounts] = useState<YouTubeAccountRecord[]>([]);
+  const [publishingLogs, setPublishingLogs] = useState<PublishingLogRecord[]>([]);
+  const [musicTracks, setMusicTracks] = useState<MusicTrackRecord[]>([]);
+  const [settings, setSettings] = useState<UserSettings | null>(null);
+  const [serverHealth, setServerHealth] = useState<ServerHealthResponse | null>(null);
+  const [dataLoading, setDataLoading] = useState(true);
+
+  const [activeUploads, setActiveUploads] = useState<ActiveUploadItem[]>([]);
+  const [mediaTokens, setMediaTokens] = useState<Record<string, string>>({});
+  const [mediaVersions, setMediaVersions] = useState<Record<string, number>>({});
+  const [transcriptsByJob, setTranscriptsByJob] = useState<Record<string, TranscriptSegment[]>>({});
+
+  const uploadHandlesRef = useRef<Record<string, UploadTaskHandle>>({});
+  const pollTimersRef = useRef<Record<string, number>>({});
+  const clipsRef = useRef<ClipRecord[]>([]);
+  const schedulesRef = useRef<ScheduleRecord[]>([]);
+  const settingsRef = useRef<UserSettings | null>(null);
+  const syncedTerminalSchedulesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
+
+  useEffect(() => {
+    schedulesRef.current = schedules;
+  }, [schedules]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(pollTimersRef.current).forEach((timerId) => window.clearInterval(timerId));
+      pollTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
+    fetchServerHealth()
+      .then(setServerHealth)
+      .catch((err) => console.warn('Health check unavailable:', err));
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setSourceVideos([]);
+      setProcessingJobs([]);
+      setClips([]);
+      setClipAssets([]);
+      setClipMetadata([]);
+      setSchedules([]);
+      setServerScheduleState(null);
+      setYoutubeAccounts([]);
+      setPublishingLogs([]);
+      setMusicTracks([]);
+      setSettings(null);
+      setDataLoading(false);
+      return;
+    }
+
+    setDataLoading(true);
+    let initialDone = false;
+    const markReady = () => {
+      if (!initialDone) {
+        initialDone = true;
+        setDataLoading(false);
+      }
+    };
+
+    const unsubs = [
+      subscribeUserOwnedCollection<SourceVideo>('source_videos', user.uid, (rows) => {
+        setSourceVideos(rows);
+        markReady();
+      }),
+      subscribeUserOwnedCollection<ProcessingJob>('processing_jobs', user.uid, setProcessingJobs),
+      subscribeUserOwnedCollection<ClipRecord>('clips', user.uid, setClips),
+      subscribeUserOwnedCollection<ClipAssetRecord>('clip_assets', user.uid, setClipAssets),
+      subscribeUserOwnedCollection<ClipMetadataRecord>('metadata', user.uid, setClipMetadata),
+      subscribeUserOwnedCollection<ScheduleRecord>('schedules', user.uid, setSchedules),
+      subscribeUserOwnedCollection<YouTubeAccountRecord>('youtube_accounts', user.uid, setYoutubeAccounts),
+      subscribeUserOwnedCollection<PublishingLogRecord>('publishing_logs', user.uid, setPublishingLogs, 50),
+      subscribeUserOwnedCollection<MusicTrackRecord>('music_library', user.uid, setMusicTracks),
+      subscribeUserSettings(user.uid, setSettings),
+    ];
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, user]);
+
+  const syncSchedulesWithServer = useCallback(async () => {
+    if (!user) return;
+    try {
+      const state = await fetchServerSchedules();
+      setServerScheduleState(state);
+
+      const firestoreMap = new Map(schedulesRef.current.map((s) => [s.id, s]));
+      const clipMap = new Map(clipsRef.current.map((c) => [c.id, c]));
+
+      for (const item of state.items) {
+        const fsEntry = firestoreMap.get(item.scheduleId);
+        if (!fsEntry) continue;
+
+        const targetClip = clipMap.get(item.clipId);
+        const statusChanged = fsEntry.status !== item.status;
+        const videoIdChanged = Boolean(item.youtubeVideoId && fsEntry.youtubeVideoId !== item.youtubeVideoId);
+
+        if (statusChanged || videoIdChanged) {
+          if (fsEntry.status !== 'published') {
+            await updateScheduleRecord(item.scheduleId, {
+              status: item.status,
+              ...(item.youtubeVideoId ? { youtubeVideoId: item.youtubeVideoId } : {}),
+              ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
+            }).catch(() => undefined);
+          }
+
+          if (targetClip && targetClip.publishingStatus !== 'published') {
+            const nextPubStatus =
+              item.status === 'published'
+                ? 'published'
+                : item.status === 'publishing'
+                  ? 'uploading'
+                  : item.status === 'failed'
+                    ? 'failed'
+                    : item.status === 'scheduled'
+                      ? 'scheduled'
+                      : 'pending';
+            await updateClipPublishingStatus(targetClip.id, nextPubStatus).catch(() => undefined);
+          }
+
+          const logKey = `${item.scheduleId}:${item.status}`;
+          if (
+            (item.status === 'published' || item.status === 'failed') &&
+            !syncedTerminalSchedulesRef.current.has(logKey)
+          ) {
+            syncedTerminalSchedulesRef.current.add(logKey);
+            await createPublishingLog({
+              logId: generateSafeId('log'),
+              userId: user.uid,
+              clipId: item.clipId,
+              scheduleId: item.scheduleId,
+              ...(item.youtubeVideoId ? { youtubeVideoId: item.youtubeVideoId } : {}),
+              action: item.status === 'published' ? 'scheduled_publish_completed' : 'scheduled_publish_failed',
+              status: item.status === 'published' ? 'success' : 'error',
+              message:
+                item.status === 'published'
+                  ? `Scheduled Short "${item.title}" published to YouTube (${item.youtubeVideoId || 'video ready'}).`
+                  : item.errorMessage || `Scheduled upload failed for "${item.title}".`,
+            }).catch(() => undefined);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if background poll runs before auth token stabilizes
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!authReady || !user) return;
+    void syncSchedulesWithServer();
+    const timer = window.setInterval(() => {
+      const hasActiveQueue = schedulesRef.current.some(
+        (s) => s.status === 'scheduled' || s.status === 'publishing'
+      );
+      if (hasActiveQueue) {
+        void syncSchedulesWithServer();
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [authReady, user, syncSchedulesWithServer]);
+
+  const ensureMediaToken = useCallback(
+    async (videoId: string): Promise<string> => {
+      const existing = mediaTokens[videoId];
+      if (existing) return existing;
+      const token = await signMediaAccess(videoId);
+      setMediaTokens((prev) => ({ ...prev, [videoId]: token }));
+      return token;
+    },
+    [mediaTokens]
+  );
+
+  const ensureClipMediaToken = useCallback(
+    async (clipId: string): Promise<string> => {
+      const existing = mediaTokens[clipId];
+      if (existing) return existing;
+      const token = await signClipMediaAccess(clipId);
+      setMediaTokens((prev) => ({ ...prev, [clipId]: token }));
+      return token;
+    },
+    [mediaTokens]
+  );
+
+  const ensureMusicMediaToken = useCallback(
+    async (trackId: string): Promise<string> => {
+      const existing = mediaTokens[trackId];
+      if (existing) return existing;
+      const token = await signMusicMediaAccess(trackId);
+      setMediaTokens((prev) => ({ ...prev, [trackId]: token }));
+      return token;
+    },
+    [mediaTokens]
+  );
+
+  const runInspectionPipeline = useCallback(
+    async (videoId: string, uid: string, jobId: string) => {
+      try {
+        const inspected = await inspectUploadedVideo(videoId);
+        setMediaTokens((prev) => ({ ...prev, [videoId]: inspected.mediaToken }));
+
+        await updateSourceVideoInspection(videoId, {
+          duration: inspected.duration,
+          width: inspected.width,
+          height: inspected.height,
+          fps: inspected.fps,
+          codec: inspected.codec,
+          thumbnailPath: inspected.thumbnailPath,
+        });
+
+        await updateProcessingJobRecord(jobId, {
+          status: 'completed',
+          progress: 100,
+        });
+
+        await createPublishingLog({
+          logId: generateSafeId('log'),
+          userId: uid,
+          action: 'video_inspected',
+          status: 'success',
+          message: `Video ready (${inspected.width}x${inspected.height}, ${inspected.duration}s, ${inspected.codec}).`,
+        });
+
+        setActiveUploads((prev) =>
+          prev.map((item) =>
+            item.videoId === videoId ? { ...item, phase: 'ready', progress: 100 } : item
+          )
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'FFprobe inspection failed.';
+        await markSourceVideoFailed(videoId, message).catch(() => undefined);
+        await updateProcessingJobRecord(jobId, {
+          status: 'failed',
+          progress: 0,
+          errorMessage: message,
+        }).catch(() => undefined);
+
+        await createPublishingLog({
+          logId: generateSafeId('log'),
+          userId: uid,
+          action: 'video_inspection_failed',
+          status: 'error',
+          message,
+        }).catch(() => undefined);
+
+        setActiveUploads((prev) =>
+          prev.map((item) =>
+            item.videoId === videoId ? { ...item, phase: 'failed', errorMessage: message } : item
+          )
+        );
+      }
+    },
+    []
+  );
+
+  const startVideoUpload = useCallback(
+    async (file: File) => {
+      if (!user) {
+        throw new Error('Please sign in before uploading videos.');
+      }
+
+      const videoId = generateSafeId('vid');
+      const jobId = generateSafeId('job');
+
+      setActiveUploads((prev) => [
+        {
+          videoId,
+          filename: file.name,
+          fileSize: file.size,
+          mimeType: file.type || 'video/mp4',
+          phase: 'uploading',
+          progress: 0,
+          uploadedBytes: 0,
+        },
+        ...prev,
+      ]);
+
+      const handle = uploadVideoWithProgress(file, videoId, (loaded, _total, percent) => {
+        setActiveUploads((prev) =>
+          prev.map((item) =>
+            item.videoId === videoId
+              ? { ...item, progress: percent, uploadedBytes: loaded }
+              : item
+          )
+        );
+      });
+
+      uploadHandlesRef.current[videoId] = handle;
+
+      try {
+        const uploaded = await handle.promise;
+        delete uploadHandlesRef.current[videoId];
+
+        setMediaTokens((prev) => ({ ...prev, [videoId]: uploaded.mediaToken }));
+        setActiveUploads((prev) =>
+          prev.map((item) =>
+            item.videoId === videoId ? { ...item, phase: 'inspecting', progress: 100 } : item
+          )
+        );
+
+        await createSourceVideoRecord({
+          videoId,
+          userId: user.uid,
+          filename: uploaded.filename,
+          originalName: uploaded.originalName,
+          mimeType: uploaded.mimeType,
+          fileSize: uploaded.fileSize,
+          filePath: uploaded.filePath,
+          storageProvider: uploaded.storageProvider,
+        });
+
+        await createProcessingJobRecord({
+          jobId,
+          userId: user.uid,
+          sourceVideoId: videoId,
+          stage: 'upload_inspection',
+          idempotencyKey: `inspect_${videoId}`,
+        });
+
+        await createPublishingLog({
+          logId: generateSafeId('log'),
+          userId: user.uid,
+          action: 'video_uploaded',
+          status: 'info',
+          message: `Uploaded "${uploaded.originalName}" to ${uploaded.storageProvider} storage.`,
+        });
+
+        void runInspectionPipeline(videoId, user.uid, jobId);
+      } catch (err) {
+        delete uploadHandlesRef.current[videoId];
+        const isCancelled = err instanceof DOMException && err.name === 'AbortError';
+        const message = err instanceof Error ? err.message : 'Upload failed.';
+        setActiveUploads((prev) =>
+          prev.map((item) =>
+            item.videoId === videoId
+              ? {
+                  ...item,
+                  phase: isCancelled ? 'cancelled' : 'failed',
+                  errorMessage: isCancelled ? 'Upload cancelled.' : message,
+                }
+              : item
+          )
+        );
+        if (!isCancelled) {
+          throw err;
+        }
+      }
+    },
+    [runInspectionPipeline, user]
+  );
+
+  const cancelVideoUpload = useCallback((videoId: string) => {
+    const handle = uploadHandlesRef.current[videoId];
+    if (handle) {
+      handle.abort();
+      delete uploadHandlesRef.current[videoId];
+    }
+  }, []);
+
+  const dismissUploadItem = useCallback((videoId: string) => {
+    setActiveUploads((prev) => prev.filter((item) => item.videoId !== videoId));
+  }, []);
+
+  const retryVideoInspection = useCallback(
+    async (video: SourceVideo) => {
+      if (!user) return;
+      await retrySourceVideoInspection(video.id);
+      const existingJob = processingJobs.find(
+        (j) => j.sourceVideoId === video.id && j.stage === 'upload_inspection'
+      );
+      const jobId = existingJob?.id || generateSafeId('job');
+      const nextRetry = (existingJob?.retryCount ?? 0) + 1;
+
+      if (existingJob && (existingJob.status === 'failed' || existingJob.status === 'cancelled')) {
+        await updateProcessingJobRecord(jobId, {
+          status: 'queued',
+          progress: 25,
+          errorMessage: '',
+          retryCount: nextRetry,
+        });
+        await updateProcessingJobRecord(jobId, {
+          status: 'running',
+          progress: 45,
+        });
+      } else {
+        await createProcessingJobRecord({
+          jobId,
+          userId: user.uid,
+          sourceVideoId: video.id,
+          stage: 'upload_inspection',
+          idempotencyKey: `inspect_${video.id}_${nextRetry}`,
+        });
+      }
+
+      await runInspectionPipeline(video.id, user.uid, jobId);
+    },
+    [processingJobs, runInspectionPipeline, user]
+  );
+
+  const startHighlightGeneration = useCallback(
+    async (video: SourceVideo, regenerate = false) => {
+      if (!user) {
+        throw new Error('Please sign in before generating highlights.');
+      }
+      if (video.status !== 'ready' && video.status !== 'completed') {
+        throw new Error('Video must finish inspection before AI highlight extraction can run.');
+      }
+
+      const previousStatus = video.status;
+      await markSourceVideoProcessing(video.id);
+
+      const preferredStyle: SubtitleStyle = settingsRef.current?.defaultSubtitleStyle || 'clean';
+
+      let initialJob;
+      try {
+        initialJob = await processVideoHighlights(video.id, {
+          maxClips: 5,
+          regenerate,
+          subtitleStyle: preferredStyle,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to start AI highlight detection.';
+        await markSourceVideoHighlightFallbackReady(video.id, message).catch(() => undefined);
+        throw err;
+      }
+
+      await createProcessingJobRecord({
+        jobId: initialJob.jobId,
+        userId: user.uid,
+        sourceVideoId: video.id,
+        stage: initialJob.stage,
+        idempotencyKey: `highlights_${video.id}_${Date.now()}`,
+        progress: initialJob.progress,
+      });
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        action: regenerate ? 'highlights_regenerating' : 'highlights_started',
+        status: 'info',
+        message: `${regenerate ? 'Regenerating' : 'Started'} AI highlight detection for "${video.originalName}".`,
+      }).catch(() => undefined);
+
+      let lastStage = initialJob.stage;
+      let lastProgress = initialJob.progress;
+      let settling = false;
+
+      const timerId = window.setInterval(() => {
+        if (settling) return;
+        void (async () => {
+          try {
+            const snap = await fetchHighlightJob(initialJob.jobId);
+
+            if (snap.transcriptSegments.length > 0) {
+              setTranscriptsByJob((prev) => ({
+                ...prev,
+                [initialJob.jobId]: snap.transcriptSegments,
+              }));
+            }
+
+            if (snap.status === 'running' || snap.status === 'queued') {
+              if (snap.stage !== lastStage || snap.progress !== lastProgress) {
+                lastStage = snap.stage;
+                lastProgress = snap.progress;
+                await updateProcessingJobRecord(initialJob.jobId, {
+                  stage: snap.stage,
+                  status: snap.status,
+                  progress: snap.progress,
+                }).catch(() => undefined);
+              }
+              return;
+            }
+
+            settling = true;
+            window.clearInterval(timerId);
+            delete pollTimersRef.current[initialJob.jobId];
+
+            if (snap.status === 'completed') {
+              if (regenerate) {
+                const existingClips = clipsRef.current.filter((c) => c.sourceVideoId === video.id);
+                await Promise.all(
+                  existingClips.map(async (oldClip) => {
+                    await deleteServerClip(oldClip.id).catch(() => undefined);
+                    await deleteClipRecord(oldClip.id).catch(() => undefined);
+                  })
+                );
+              }
+
+              const tokenPatch: Record<string, string> = {};
+              const versionPatch: Record<string, number> = {};
+              const nowVer = Date.now();
+              snap.clips.forEach((c) => {
+                tokenPatch[c.clipId] = c.mediaToken;
+                versionPatch[c.clipId] = nowVer;
+              });
+              setMediaTokens((prev) => ({ ...prev, ...tokenPatch }));
+              setMediaVersions((prev) => ({ ...prev, ...versionPatch }));
+
+              await Promise.all(
+                snap.clips.map((c) =>
+                  createClipRecord({
+                    clipId: c.clipId,
+                    userId: user.uid,
+                    sourceVideoId: video.id,
+                    startTime: c.startTime,
+                    endTime: c.endTime,
+                    duration: c.duration,
+                    title: c.title,
+                    description: c.description,
+                    highlightScore: c.highlightScore,
+                    reason: c.reason,
+                    filePath: c.filePath,
+                    thumbnailPath: c.thumbnailPath,
+                  })
+                )
+              );
+
+              await updateProcessingJobRecord(initialJob.jobId, {
+                stage: 'clip_rendering',
+                status: 'completed',
+                progress: 100,
+              }).catch(() => undefined);
+
+              await markSourceVideoCompleted(video.id, snap.clips.length);
+
+              await createPublishingLog({
+                logId: generateSafeId('log'),
+                userId: user.uid,
+                action: 'highlights_generated',
+                status: 'success',
+                message: `Generated ${snap.clips.length} vertical 9:16 highlight clip(s) from "${video.originalName}".`,
+              }).catch(() => undefined);
+            } else if (snap.status === 'failed') {
+              const errMsg = snap.errorMessage || 'AI highlight generation failed.';
+              await updateProcessingJobRecord(initialJob.jobId, {
+                stage: snap.stage,
+                status: 'failed',
+                progress: snap.progress,
+                errorMessage: errMsg,
+              }).catch(() => undefined);
+
+              if (previousStatus === 'completed') {
+                await markSourceVideoCompleted(
+                  video.id,
+                  clipsRef.current.filter((c) => c.sourceVideoId === video.id).length
+                ).catch(() => undefined);
+              } else {
+                await markSourceVideoHighlightFallbackReady(video.id, errMsg).catch(() => undefined);
+              }
+
+              await createPublishingLog({
+                logId: generateSafeId('log'),
+                userId: user.uid,
+                action: 'highlights_failed',
+                status: 'error',
+                message: errMsg,
+              }).catch(() => undefined);
+            }
+          } catch (pollErr) {
+            console.warn('Highlight job polling warning:', pollErr);
+          }
+        })();
+      }, 2000);
+
+      pollTimersRef.current[initialJob.jobId] = timerId;
+    },
+    [user]
+  );
+
+  const renderEditedClip = useCallback(
+    async (
+      clip: ClipRecord,
+      payload: RenderClipRequest & { title: string; description?: string }
+    ) => {
+      if (!user) throw new Error('Sign in required to render clips.');
+      const rendered = await renderClipWithEffects(clip.id, {
+        sourceVideoId: payload.sourceVideoId,
+        startTime: payload.startTime,
+        endTime: payload.endTime,
+        framingMode: payload.framingMode,
+        subtitleStyle: payload.subtitleStyle,
+        burnSubtitles: payload.burnSubtitles,
+        captionText: payload.captionText,
+        musicTrackId: payload.musicTrackId,
+        musicVolume: payload.musicVolume,
+        thumbnailTimestamp: payload.thumbnailTimestamp,
+      });
+
+      const ver = Date.now();
+      setMediaTokens((prev) => ({ ...prev, [clip.id]: rendered.mediaToken }));
+      setMediaVersions((prev) => ({ ...prev, [clip.id]: ver }));
+
+      if (clip.publishingStatus !== 'published') {
+        await updateClipEditedDetails(clip.id, {
+          title: payload.title,
+          description: payload.description,
+          startTime: rendered.startTime,
+          endTime: rendered.endTime,
+          duration: rendered.duration,
+          filePath: rendered.filePath,
+          thumbnailPath: rendered.thumbnailPath,
+        });
+      }
+
+      await createClipAssetRecord({
+        assetId: generateSafeId('ast'),
+        userId: user.uid,
+        clipId: clip.id,
+        assetType: 'vertical_video',
+        filePath: rendered.filePath,
+        subtitleStyle: rendered.subtitleStyle,
+        ...(payload.musicTrackId ? { musicTrackId: payload.musicTrackId } : {}),
+      });
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        clipId: clip.id,
+        action: 'clip_rendered',
+        status: 'success',
+        message: `Rendered 9:16 vertical clip "${payload.title}" (${rendered.framingMode}, ${rendered.subtitleStyle} captions${rendered.hasMusic ? ', ducked music' : ''}).`,
+      }).catch(() => undefined);
+    },
+    [user]
+  );
+
+  const updateClipThumbnailFrame = useCallback(
+    async (clip: ClipRecord, timestampSeconds: number) => {
+      if (!user) throw new Error('Sign in required.');
+      const result = await captureClipThumbnail(clip.id, timestampSeconds);
+      setMediaTokens((prev) => ({ ...prev, [clip.id]: result.mediaToken }));
+      setMediaVersions((prev) => ({ ...prev, [clip.id]: result.updatedAt }));
+
+      await createClipAssetRecord({
+        assetId: generateSafeId('ast'),
+        userId: user.uid,
+        clipId: clip.id,
+        assetType: 'thumbnail',
+        filePath: result.thumbnailPath,
+      });
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        clipId: clip.id,
+        action: 'thumbnail_captured',
+        status: 'info',
+        message: `Updated thumbnail frame at ${timestampSeconds.toFixed(1)}s for "${clip.title}".`,
+      }).catch(() => undefined);
+    },
+    [user]
+  );
+
+  const saveClipMetadata = useCallback(
+    async (
+      clipId: string,
+      payload: { title: string; description: string; hashtags: string[]; keywords: string[] }
+    ) => {
+      if (!user) throw new Error('Sign in required.');
+      const metadataId = `meta_${clipId}`;
+      const existing = clipMetadata.find((m) => m.id === metadataId || m.clipId === clipId);
+      await upsertClipMetadataRecord({
+        metadataId: existing?.id || metadataId,
+        userId: user.uid,
+        clipId,
+        title: payload.title,
+        description: payload.description,
+        hashtags: payload.hashtags,
+        keywords: payload.keywords,
+        isUpdate: Boolean(existing),
+      });
+    },
+    [clipMetadata, user]
+  );
+
+  const generateAndSaveClipMetadata = useCallback(
+    async (clip: ClipRecord, context?: { transcriptSnippet?: string }) => {
+      if (!user) throw new Error('Sign in required.');
+      const generated = await generateClipYouTubeMetadata(clip.id, {
+        title: clip.title,
+        description: clip.description,
+        reason: clip.reason,
+        transcriptSnippet: context?.transcriptSnippet,
+      });
+
+      await saveClipMetadata(clip.id, generated);
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        clipId: clip.id,
+        action: 'metadata_generated',
+        status: 'success',
+        message: `Generated AI YouTube SEO metadata for "${clip.title}".`,
+      }).catch(() => undefined);
+
+      return generated;
+    },
+    [saveClipMetadata, user]
+  );
+
+  const uploadMusicTrack = useCallback(
+    async (
+      file: File,
+      details: { title: string; artist: string; mood: string; bpm: number; licenseType: string }
+    ) => {
+      if (!user) throw new Error('Sign in required to upload music.');
+      const trackId = generateSafeId('trk');
+      const uploaded = await uploadMusicTrackFile(file, trackId);
+      setMediaTokens((prev) => ({ ...prev, [trackId]: uploaded.mediaToken }));
+
+      await createMusicTrackRecord({
+        trackId,
+        userId: user.uid,
+        title: details.title,
+        artist: details.artist,
+        mood: details.mood,
+        bpm: details.bpm,
+        duration: uploaded.duration,
+        licenseType: details.licenseType,
+        filePath: uploaded.filePath,
+      });
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        action: 'music_uploaded',
+        status: 'info',
+        message: `Added licensed audio track "${details.title}" (${uploaded.duration.toFixed(1)}s).`,
+      }).catch(() => undefined);
+    },
+    [user]
+  );
+
+  const deleteMusicTrack = useCallback(
+    async (track: MusicTrackRecord) => {
+      if (!user) return;
+      await deleteServerMusicTrack(track.id);
+      await deleteMusicTrackRecord(track.id);
+    },
+    [user]
+  );
+
+  const publishClipImmediately = useCallback(
+    async (
+      clip: ClipRecord,
+      payload: {
+        title: string;
+        description: string;
+        tags: string[];
+        privacyStatus: YouTubePrivacyStatus;
+      }
+    ): Promise<PublishYouTubeResponse> => {
+      if (!user) throw new Error('Sign in required to publish.');
+      if (clip.publishingStatus === 'published') {
+        throw new Error('This clip has already been published to YouTube.');
+      }
+
+      await updateClipPublishingStatus(clip.id, 'uploading');
+
+      try {
+        const result = await publishClipToYouTube(clip.id, payload);
+        await updateClipPublishingStatus(clip.id, 'published');
+
+        const matchingSchedule = schedulesRef.current.find(
+          (s) => s.clipId === clip.id && s.status !== 'published'
+        );
+        if (matchingSchedule) {
+          await updateScheduleRecord(matchingSchedule.id, {
+            status: 'published',
+            youtubeVideoId: result.youtubeVideoId,
+          }).catch(() => undefined);
+          await deleteServerSchedule(matchingSchedule.id).catch(() => undefined);
+        } else {
+          // Record a published schedule entry so Analytics & History track this YouTube video ID
+          const acct = youtubeAccounts.find((a) => a.status === 'connected');
+          await createScheduleRecord({
+            scheduleId: generateSafeId('sch'),
+            userId: user.uid,
+            clipId: clip.id,
+            ...(acct ? { youtubeAccountId: acct.id } : {}),
+            scheduledFor: new Date().toISOString(),
+            timezone: settingsRef.current?.timezone || 'Asia/Kolkata',
+            status: 'published',
+            youtubeVideoId: result.youtubeVideoId,
+          }).catch(() => undefined);
+        }
+
+        await createPublishingLog({
+          logId: generateSafeId('log'),
+          userId: user.uid,
+          clipId: clip.id,
+          youtubeVideoId: result.youtubeVideoId,
+          action: 'youtube_published',
+          status: 'success',
+          message: `Published "${payload.title}" to YouTube (${result.privacyStatus}) — ${result.youtubeUrl}`,
+        }).catch(() => undefined);
+
+        return result;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'YouTube upload failed.';
+        await updateClipPublishingStatus(clip.id, 'failed').catch(() => undefined);
+        await createPublishingLog({
+          logId: generateSafeId('log'),
+          userId: user.uid,
+          clipId: clip.id,
+          action: 'youtube_publish_failed',
+          status: 'error',
+          message,
+        }).catch(() => undefined);
+        throw err;
+      }
+    },
+    [user, youtubeAccounts]
+  );
+
+  const scheduleClipForPublishing = useCallback(
+    async (
+      clip: ClipRecord,
+      payload: {
+        title: string;
+        description: string;
+        tags: string[];
+        privacyStatus: YouTubePrivacyStatus;
+        scheduledFor: string;
+        timezone: string;
+      }
+    ) => {
+      if (!user) throw new Error('Sign in required to schedule publishing.');
+      if (clip.publishingStatus === 'published') {
+        throw new Error('This clip has already been published.');
+      }
+
+      const scheduleId = generateSafeId('sch');
+      await upsertServerSchedule({
+        scheduleId,
+        clipId: clip.id,
+        title: payload.title,
+        description: payload.description,
+        tags: payload.tags,
+        privacyStatus: payload.privacyStatus,
+        scheduledFor: payload.scheduledFor,
+        timezone: payload.timezone,
+      });
+
+      const acct = youtubeAccounts.find((a) => a.status === 'connected');
+      await createScheduleRecord({
+        scheduleId,
+        userId: user.uid,
+        clipId: clip.id,
+        ...(acct ? { youtubeAccountId: acct.id } : {}),
+        scheduledFor: payload.scheduledFor,
+        timezone: payload.timezone,
+        status: 'scheduled',
+      });
+
+      await updateClipPublishingStatus(clip.id, 'scheduled').catch(() => undefined);
+
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        clipId: clip.id,
+        scheduleId,
+        action: 'clip_scheduled',
+        status: 'info',
+        message: `Scheduled "${payload.title}" for ${new Date(payload.scheduledFor).toLocaleString()} (${payload.timezone}).`,
+      }).catch(() => undefined);
+
+      await syncSchedulesWithServer();
+    },
+    [syncSchedulesWithServer, user, youtubeAccounts]
+  );
+
+  const toggleSchedulePause = useCallback(
+    async (schedule: ScheduleRecord) => {
+      if (schedule.status === 'published') return;
+      const nextStatus = schedule.status === 'paused' ? 'scheduled' : 'paused';
+      await setServerScheduleStatus(schedule.id, nextStatus).catch(() => undefined);
+      await updateScheduleRecord(schedule.id, { status: nextStatus });
+      await syncSchedulesWithServer();
+    },
+    [syncSchedulesWithServer]
+  );
+
+  const cancelOrDeleteSchedule = useCallback(
+    async (schedule: ScheduleRecord) => {
+      await deleteServerSchedule(schedule.id).catch(() => undefined);
+      await deleteScheduleRecord(schedule.id);
+      const targetClip = clipsRef.current.find((c) => c.id === schedule.clipId);
+      if (targetClip && targetClip.publishingStatus === 'scheduled') {
+        await updateClipPublishingStatus(targetClip.id, 'pending').catch(() => undefined);
+      }
+      await syncSchedulesWithServer();
+    },
+    [syncSchedulesWithServer]
+  );
+
+  const syncSchedulerSettings = useCallback(
+    async (dailyLimit: number, autoPublishPaused: boolean) => {
+      const updated = await updateServerScheduleSettings({ dailyLimit, autoPublishPaused });
+      setServerScheduleState(updated);
+    },
+    []
+  );
+
+  const deleteClipAndArtifacts = useCallback(
+    async (clip: ClipRecord) => {
+      if (!user) return;
+      await deleteServerClip(clip.id);
+      await deleteClipRecord(clip.id);
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        clipId: clip.id,
+        action: 'clip_deleted',
+        status: 'info',
+        message: `Deleted highlight clip "${clip.title}".`,
+      }).catch(() => undefined);
+    },
+    [user]
+  );
+
+  const deleteVideoAndArtifacts = useCallback(
+    async (video: SourceVideo) => {
+      if (!user) return;
+      await deleteServerVideo(video.id);
+      const relatedClips = clips.filter((c) => c.sourceVideoId === video.id);
+      await Promise.all(
+        relatedClips.map(async (c) => {
+          await deleteServerClip(c.id).catch(() => undefined);
+          await deleteClipRecord(c.id).catch(() => undefined);
+        })
+      );
+      const relatedJobs = processingJobs.filter((j) => j.sourceVideoId === video.id);
+      await Promise.all(relatedJobs.map((j) => deleteProcessingJobRecord(j.id).catch(() => undefined)));
+      await deleteSourceVideoRecord(video.id);
+      await createPublishingLog({
+        logId: generateSafeId('log'),
+        userId: user.uid,
+        action: 'video_deleted',
+        status: 'info',
+        message: `Removed "${video.originalName}" from studio library and disk storage.`,
+      }).catch(() => undefined);
+    },
+    [clips, processingJobs, user]
+  );
+
+  return (
+    <StudioDataContext.Provider
+      value={{
+        sourceVideos,
+        processingJobs,
+        clips,
+        clipAssets,
+        clipMetadata,
+        schedules,
+        serverScheduleState,
+        youtubeAccounts,
+        publishingLogs,
+        musicTracks,
+        settings,
+        serverHealth,
+        dataLoading,
+        activeUploads,
+        mediaTokens,
+        mediaVersions,
+        transcriptsByJob,
+        startVideoUpload,
+        cancelVideoUpload,
+        dismissUploadItem,
+        retryVideoInspection,
+        startHighlightGeneration,
+        deleteVideoAndArtifacts,
+        deleteClipAndArtifacts,
+        ensureMediaToken,
+        ensureClipMediaToken,
+        ensureMusicMediaToken,
+        renderEditedClip,
+        updateClipThumbnailFrame,
+        generateAndSaveClipMetadata,
+        saveClipMetadata,
+        uploadMusicTrack,
+        deleteMusicTrack,
+        publishClipImmediately,
+        scheduleClipForPublishing,
+        toggleSchedulePause,
+        cancelOrDeleteSchedule,
+        syncSchedulerSettings,
+        syncSchedulesWithServer,
+      }}
+    >
+      {children}
+    </StudioDataContext.Provider>
+  );
+}
+
+export function useStudioData(): StudioDataContextValue {
+  const ctx = useContext(StudioDataContext);
+  if (!ctx) {
+    throw new Error('useStudioData must be used inside StudioDataProvider.');
+  }
+  return ctx;
+}
+

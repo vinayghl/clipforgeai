@@ -1,0 +1,501 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isVerifiedOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // 3. Entity Validation Blueprints (Create & Update)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isNonEmptyString(data.email, 254)
+        && data.email.size() >= 3
+        && isNonEmptyString(data.displayName, 120)
+        && (!('photoURL' in data) || isOptionalString(data.photoURL, 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidYouTubeAccount(data) {
+      return data.keys().hasAll(['userId', 'channelId', 'channelTitle', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'channelId', 'channelTitle', 'channelHandle', 'thumbnailUrl', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.channelId)
+        && isNonEmptyString(data.channelTitle, 150)
+        && (!('channelHandle' in data) || isOptionalString(data.channelHandle, 100))
+        && (!('thumbnailUrl' in data) || isOptionalString(data.thumbnailUrl, 512))
+        && data.status in ['connected', 'disconnected', 'token_expired']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSourceVideo(data) {
+      return data.keys().hasAll([
+          'userId', 'filename', 'originalName', 'mimeType', 'fileSize',
+          'duration', 'status', 'totalClips', 'filePath', 'storageProvider',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'filename', 'originalName', 'mimeType', 'fileSize',
+          'duration', 'width', 'height', 'fps', 'codec', 'status',
+          'totalClips', 'filePath', 'thumbnailPath', 'storageProvider',
+          'errorMessage', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isNonEmptyString(data.filename, 255)
+        && isNonEmptyString(data.originalName, 255)
+        && isNonEmptyString(data.mimeType, 100)
+        && data.mimeType.size() >= 3
+        && (data.fileSize is int || data.fileSize is float) && data.fileSize >= 0
+        && (data.duration is int || data.duration is float) && data.duration >= 0
+        && (!('width' in data) || ((data.width is int || data.width is float) && data.width >= 0))
+        && (!('height' in data) || ((data.height is int || data.height is float) && data.height >= 0))
+        && (!('fps' in data) || ((data.fps is int || data.fps is float) && data.fps >= 0))
+        && (!('codec' in data) || isOptionalString(data.codec, 64))
+        && data.status in ['uploaded', 'inspecting', 'ready', 'processing', 'completed', 'failed']
+        && (data.totalClips is int || data.totalClips is float) && data.totalClips >= 0
+        && isNonEmptyString(data.filePath, 512)
+        && (!('thumbnailPath' in data) || isOptionalString(data.thumbnailPath, 512))
+        && data.storageProvider in ['local', 's3']
+        && (!('errorMessage' in data) || isOptionalString(data.errorMessage, 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProcessingJob(data) {
+      return data.keys().hasAll([
+          'userId', 'sourceVideoId', 'stage', 'status', 'progress',
+          'idempotencyKey', 'retryCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'sourceVideoId', 'clipId', 'stage', 'status', 'progress',
+          'idempotencyKey', 'errorMessage', 'retryCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.sourceVideoId)
+        && (!('clipId' in data) || isOptionalString(data.clipId, 128))
+        && data.stage in ['upload_inspection', 'audio_extraction', 'transcription', 'highlight_detection', 'clip_rendering', 'youtube_upload']
+        && data.status in ['queued', 'running', 'completed', 'failed', 'cancelled']
+        && (data.progress is int || data.progress is float) && data.progress >= 0 && data.progress <= 100
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && data.idempotencyKey.matches('^[a-zA-Z0-9_\\-:]+$')
+        && (!('errorMessage' in data) || isOptionalString(data.errorMessage, 1000))
+        && (data.retryCount is int || data.retryCount is float) && data.retryCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClip(data) {
+      return data.keys().hasAll([
+          'userId', 'sourceVideoId', 'startTime', 'endTime', 'duration',
+          'title', 'highlightScore', 'status', 'publishingStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'sourceVideoId', 'startTime', 'endTime', 'duration',
+          'title', 'description', 'highlightScore', 'reason', 'status',
+          'publishingStatus', 'filePath', 'thumbnailPath', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.sourceVideoId)
+        && (data.startTime is int || data.startTime is float) && data.startTime >= 0
+        && (data.endTime is int || data.endTime is float) && data.endTime > data.startTime
+        && (data.duration is int || data.duration is float) && data.duration > 0
+        && isNonEmptyString(data.title, 150)
+        && (!('description' in data) || isOptionalString(data.description, 1000))
+        && (data.highlightScore is int || data.highlightScore is float) && data.highlightScore >= 0 && data.highlightScore <= 100
+        && (!('reason' in data) || isOptionalString(data.reason, 500))
+        && data.status in ['pending', 'processing', 'completed', 'failed']
+        && data.publishingStatus in ['pending', 'scheduled', 'uploading', 'published', 'failed']
+        && (!('filePath' in data) || isOptionalString(data.filePath, 512))
+        && (!('thumbnailPath' in data) || isOptionalString(data.thumbnailPath, 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClipAsset(data) {
+      return data.keys().hasAll(['userId', 'clipId', 'assetType', 'filePath', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'clipId', 'assetType', 'filePath', 'subtitleStyle', 'musicTrackId', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.clipId)
+        && data.assetType in ['vertical_video', 'subtitles', 'mixed_audio', 'thumbnail']
+        && isNonEmptyString(data.filePath, 512)
+        && (!('subtitleStyle' in data) || data.subtitleStyle in ['clean', 'creator', 'minimal'])
+        && (!('musicTrackId' in data) || isOptionalString(data.musicTrackId, 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClipMetadata(data) {
+      return data.keys().hasAll(['userId', 'clipId', 'title', 'description', 'hashtags', 'keywords', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'clipId', 'title', 'description', 'hashtags', 'keywords', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.clipId)
+        && isNonEmptyString(data.title, 100)
+        && isOptionalString(data.description, 2000)
+        && data.hashtags is list && data.hashtags.size() <= 15
+        && (data.hashtags.size() == 0 || (data.hashtags[0] is string && data.hashtags[0].size() <= 64))
+        && data.keywords is list && data.keywords.size() <= 20
+        && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleEntry(data) {
+      return data.keys().hasAll(['userId', 'clipId', 'scheduledFor', 'timezone', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'clipId', 'youtubeAccountId', 'scheduledFor', 'timezone', 'status', 'youtubeVideoId', 'errorMessage', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.clipId)
+        && (!('youtubeAccountId' in data) || isOptionalString(data.youtubeAccountId, 128))
+        && isNonEmptyString(data.scheduledFor, 64) && data.scheduledFor.size() >= 10
+        && isNonEmptyString(data.timezone, 64) && data.timezone.size() >= 2
+        && data.status in ['scheduled', 'publishing', 'published', 'paused', 'cancelled', 'failed']
+        && (!('youtubeVideoId' in data) || isOptionalString(data.youtubeVideoId, 64))
+        && (!('errorMessage' in data) || isOptionalString(data.errorMessage, 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublishingLog(data) {
+      return data.keys().hasAll(['userId', 'action', 'status', 'message', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'clipId', 'scheduleId', 'action', 'status', 'message', 'youtubeVideoId', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && (!('clipId' in data) || isOptionalString(data.clipId, 128))
+        && (!('scheduleId' in data) || isOptionalString(data.scheduleId, 128))
+        && isNonEmptyString(data.action, 100)
+        && data.status in ['info', 'success', 'warning', 'error']
+        && isNonEmptyString(data.message, 500)
+        && (!('youtubeVideoId' in data) || isOptionalString(data.youtubeVideoId, 64))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMusicTrack(data) {
+      return data.keys().hasAll(['userId', 'title', 'artist', 'mood', 'bpm', 'duration', 'licenseType', 'filePath', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'title', 'artist', 'mood', 'bpm', 'duration', 'licenseType', 'filePath', 'createdAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isNonEmptyString(data.title, 120)
+        && isNonEmptyString(data.artist, 120)
+        && isNonEmptyString(data.mood, 64)
+        && (data.bpm is int || data.bpm is float) && data.bpm >= 30 && data.bpm <= 300
+        && (data.duration is int || data.duration is float) && data.duration > 0
+        && isNonEmptyString(data.licenseType, 100)
+        && isNonEmptyString(data.filePath, 512)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserSettings(data) {
+      return data.keys().hasAll(['userId', 'timezone', 'dailyLimit', 'preferredSlots', 'autoPublishPaused', 'defaultSubtitleStyle', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'timezone', 'dailyLimit', 'preferredSlots', 'autoPublishPaused', 'defaultSubtitleStyle', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isNonEmptyString(data.timezone, 64) && data.timezone.size() >= 2
+        && (data.dailyLimit is int || data.dailyLimit is float) && data.dailyLimit >= 1 && data.dailyLimit <= 25
+        && data.preferredSlots is list && data.preferredSlots.size() <= 12
+        && (data.preferredSlots.size() == 0 || (data.preferredSlots[0] is string && data.preferredSlots[0].size() <= 16))
+        && data.autoPublishPaused is bool
+        && data.defaultSubtitleStyle in ['clean', 'creator', 'minimal']
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // PII-isolated User Profiles (strict owner-only access)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // User Workspace Settings
+    match /settings/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserSettings(incoming())
+        && incoming().userId == userId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserSettings(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'timezone', 'dailyLimit', 'preferredSlots', 'autoPublishPaused', 'defaultSubtitleStyle', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // YouTube Accounts
+    match /youtube_accounts/{accountId} {
+      allow get: if isValidId(accountId) && (
+        (resource == null && isSignedIn() && accountId == ('yt_' + request.auth.uid)) ||
+        (resource != null && isOwner(existing().userId))
+      );
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(accountId)
+        && isVerifiedUser()
+        && isValidYouTubeAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId)
+        && isVerifiedOwner(existing().userId)
+        && isValidYouTubeAccount(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'channelId', 'channelTitle', 'channelHandle', 'thumbnailUrl', 'status', 'updatedAt'
+        ]);
+      allow delete: if isValidId(accountId) && isOwner(existing().userId);
+    }
+
+    // Source Videos
+    match /source_videos/{videoId} {
+      allow get: if isValidId(videoId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(videoId)
+        && isVerifiedUser()
+        && isValidSourceVideo(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(videoId)
+        && isVerifiedOwner(existing().userId)
+        && isValidSourceVideo(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update inspection metadata or status progression (non-terminal)
+          (existing().status in ['uploaded', 'inspecting', 'ready', 'processing']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'duration', 'width', 'height', 'fps', 'codec', 'thumbnailPath', 'errorMessage', 'totalClips', 'updatedAt'
+            ])) ||
+          // Action: Retry failed video inspection
+          (existing().status == 'failed'
+            && incoming().status in ['uploaded', 'inspecting']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'errorMessage', 'updatedAt'
+            ])) ||
+          // Action: Trigger clip regeneration on ready/completed video
+          (existing().status in ['ready', 'completed']
+            && incoming().status == 'processing'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(videoId) && isOwner(existing().userId);
+    }
+
+    // Processing Jobs (Master Gate: requires existing owned source_video)
+    match /processing_jobs/{jobId} {
+      allow get: if isValidId(jobId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(jobId)
+        && isVerifiedUser()
+        && isValidProcessingJob(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/source_videos/$(incoming().sourceVideoId))
+        && get(/databases/$(database)/documents/source_videos/$(incoming().sourceVideoId)).data.userId == request.auth.uid;
+      allow update: if isValidId(jobId)
+        && isVerifiedOwner(existing().userId)
+        && isValidProcessingJob(incoming())
+        && incoming().userId == existing().userId
+        && incoming().sourceVideoId == existing().sourceVideoId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Progress update (non-terminal)
+          (existing().status in ['queued', 'running'] && incoming().diff(existing()).affectedKeys().hasOnly([
+            'stage', 'status', 'progress', 'errorMessage', 'updatedAt'
+          ])) ||
+          // Action: Retry failed or cancelled job
+          (existing().status in ['failed', 'cancelled'] && incoming().status == 'queued' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'progress', 'errorMessage', 'retryCount', 'updatedAt'
+          ]))
+        );
+      allow delete: if isValidId(jobId) && isOwner(existing().userId);
+    }
+
+    // Clips (Master Gate: requires existing owned source_video)
+    match /clips/{clipId} {
+      allow get: if isValidId(clipId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(clipId)
+        && isVerifiedUser()
+        && isValidClip(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/source_videos/$(incoming().sourceVideoId))
+        && get(/databases/$(database)/documents/source_videos/$(incoming().sourceVideoId)).data.userId == request.auth.uid;
+      allow update: if isValidId(clipId)
+        && isVerifiedOwner(existing().userId)
+        && isValidClip(incoming())
+        && incoming().userId == existing().userId
+        && incoming().sourceVideoId == existing().sourceVideoId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit clip metadata/boundaries
+          (existing().publishingStatus != 'published' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'startTime', 'endTime', 'duration', 'status', 'filePath', 'thumbnailPath', 'updatedAt'
+          ])) ||
+          // Action: Update publishing status
+          (existing().publishingStatus != 'published' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'publishingStatus', 'updatedAt'
+          ]))
+        );
+      allow delete: if isValidId(clipId) && isOwner(existing().userId);
+    }
+
+    // Clip Assets (Master Gate: requires existing owned clip)
+    match /clip_assets/{assetId} {
+      allow get: if isValidId(assetId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(assetId)
+        && isVerifiedUser()
+        && isValidClipAsset(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/clips/$(incoming().clipId))
+        && get(/databases/$(database)/documents/clips/$(incoming().clipId)).data.userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isValidId(assetId) && isOwner(existing().userId);
+    }
+
+    // Clip Metadata (Master Gate: requires existing owned clip)
+    match /metadata/{metadataId} {
+      allow get: if isValidId(metadataId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(metadataId)
+        && isVerifiedUser()
+        && isValidClipMetadata(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/clips/$(incoming().clipId))
+        && get(/databases/$(database)/documents/clips/$(incoming().clipId)).data.userId == request.auth.uid;
+      allow update: if isValidId(metadataId)
+        && isVerifiedOwner(existing().userId)
+        && isValidClipMetadata(incoming())
+        && incoming().userId == existing().userId
+        && incoming().clipId == existing().clipId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'hashtags', 'keywords', 'updatedAt'
+        ]);
+      allow delete: if isValidId(metadataId) && isOwner(existing().userId);
+    }
+
+    // Schedules (Master Gate: requires existing owned clip)
+    match /schedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(scheduleId)
+        && isVerifiedUser()
+        && isValidScheduleEntry(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/clips/$(incoming().clipId))
+        && get(/databases/$(database)/documents/clips/$(incoming().clipId)).data.userId == request.auth.uid;
+      allow update: if isValidId(scheduleId)
+        && isVerifiedOwner(existing().userId)
+        && isValidScheduleEntry(incoming())
+        && incoming().userId == existing().userId
+        && incoming().clipId == existing().clipId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'published'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'scheduledFor', 'timezone', 'status', 'youtubeVideoId', 'errorMessage', 'updatedAt'
+        ]);
+      allow delete: if isValidId(scheduleId) && isOwner(existing().userId);
+    }
+
+    // Publishing Logs (Immutable once created)
+    match /publishing_logs/{logId} {
+      allow get: if isValidId(logId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(logId)
+        && isVerifiedUser()
+        && isValidPublishingLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isOwner(existing().userId);
+    }
+
+    // Music Library
+    match /music_library/{trackId} {
+      allow get: if isValidId(trackId) && isOwner(existing().userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isValidId(trackId)
+        && isVerifiedUser()
+        && isValidMusicTrack(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(trackId) && isOwner(existing().userId);
+    }
+  }
+}
