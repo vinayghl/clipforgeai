@@ -125,16 +125,28 @@ async function startServer() {
 
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 150,
-    skip: (req) => req.path.startsWith('/videos/upload/chunk/'),
+    max: 300,
+    skip: (req) =>
+      req.path === '/health' ||
+      req.path.startsWith('/videos/upload/chunk/') ||
+      req.path === '/media/sign' ||
+      req.path === '/media/sign-batch',
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests. Please slow down.' },
   });
 
+  const mediaSignLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Media token rate limit reached. Please slow down.' },
+  });
+
   const uploadLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 30,
+    max: 60,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Upload rate limit reached. Please try again in a few minutes.' },
@@ -797,6 +809,59 @@ async function startServer() {
       }
       const mediaToken = createMediaToken(req.user.uid, videoId, 7200);
       res.json({ mediaToken });
+    }
+  );
+
+  app.post(
+    '/api/media/sign-batch',
+    mediaSignLimiter,
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const rawVideos = Array.isArray(req.body?.videoIds) ? req.body.videoIds : [];
+      const rawClips = Array.isArray(req.body?.clipIds) ? req.body.clipIds : [];
+      const rawTracks = Array.isArray(req.body?.trackIds) ? req.body.trackIds : [];
+
+      const uniqueFilter = (items: unknown[]) =>
+        Array.from(
+          new Set(
+            items
+              .filter((v): v is string => typeof v === 'string')
+              .map((v) => v.trim())
+              .filter((v) => isValidId(v))
+          )
+        );
+
+      const videoIds = uniqueFilter(rawVideos).slice(0, 40);
+      const clipIds = uniqueFilter(rawClips).slice(0, 80);
+      const trackIds = uniqueFilter(rawTracks).slice(0, 30);
+
+      const uid = req.user.uid;
+      const tokens: Record<string, string> = {};
+      const tasks: Array<{ id: string; resolvePath: () => Promise<string | null> }> = [
+        ...videoIds.map((id) => ({ id, resolvePath: () => storage.findUserVideoFile(uid, id) })),
+        ...clipIds.map((id) => ({ id, resolvePath: () => storage.findUserClipFile(uid, id) })),
+        ...trackIds.map((id) => ({ id, resolvePath: () => storage.findUserMusicFile(uid, id) })),
+      ].slice(0, 100);
+
+      const CONCURRENCY = 10;
+      for (let i = 0; i < tasks.length; i += CONCURRENCY) {
+        const batch = tasks.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (item) => {
+            const found = await item.resolvePath().catch(() => null);
+            if (found) {
+              tokens[item.id] = createMediaToken(uid, item.id, 7200);
+            }
+          })
+        );
+      }
+
+      res.json({ tokens });
     }
   );
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Download,
@@ -17,6 +17,8 @@ import { useStudioData } from '../hooks/useStudioData';
 import type { ClipRecord } from '../types/studio';
 import { formatDuration, formatTimestamp, getStatusTone } from '../utils/formatters';
 
+const CLIPS_PAGE_SIZE = 24;
+
 export function MyClipsPage() {
   const {
     clips,
@@ -25,6 +27,7 @@ export function MyClipsPage() {
     publishingLogs,
     mediaTokens,
     ensureClipMediaToken,
+    ensureBatchMediaTokens,
     deleteClipAndArtifacts,
     startHighlightGeneration,
     settings,
@@ -45,37 +48,55 @@ export function MyClipsPage() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [page, setPage] = useState(1);
   const [previewClip, setPreviewClip] = useState<ClipRecord | null>(null);
   const [busyClipId, setBusyClipId] = useState<string | null>(null);
   const [regeneratingVideoId, setRegeneratingVideoId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const sourceMap = new Map(sourceVideos.map((v) => [v.id, v]));
+  const sourceMap = useMemo(() => new Map(sourceVideos.map((v) => [v.id, v])), [sourceVideos]);
 
-  const filteredClips = clips.filter((clip) => {
-    const matchesSource = sourceFilter === 'all' || clip.sourceVideoId === sourceFilter;
+  const filteredClips = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const matchesSearch =
-      !q ||
-      clip.title.toLowerCase().includes(q) ||
-      (clip.description || '').toLowerCase().includes(q) ||
-      (clip.reason || '').toLowerCase().includes(q);
-    return matchesSource && matchesSearch;
-  });
-
-  useEffect(() => {
-    filteredClips.forEach((clip) => {
-      if (clip.thumbnailPath && !mediaTokens[clip.id]) {
-        void ensureClipMediaToken(clip.id).catch(() => undefined);
-      }
+    return clips.filter((clip) => {
+      const matchesSource = sourceFilter === 'all' || clip.sourceVideoId === sourceFilter;
+      const matchesSearch =
+        !q ||
+        clip.title.toLowerCase().includes(q) ||
+        (clip.description || '').toLowerCase().includes(q) ||
+        (clip.reason || '').toLowerCase().includes(q);
+      return matchesSource && matchesSearch;
     });
-  }, [filteredClips, mediaTokens, ensureClipMediaToken]);
+  }, [clips, sourceFilter, searchQuery]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredClips.length / CLIPS_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleClips = useMemo(
+    () => filteredClips.slice((safePage - 1) * CLIPS_PAGE_SIZE, safePage * CLIPS_PAGE_SIZE),
+    [filteredClips, safePage]
+  );
+
+  const visibleThumbClipIdsKey = useMemo(
+    () =>
+      visibleClips
+        .filter((clip) => Boolean(clip.thumbnailPath))
+        .map((clip) => clip.id)
+        .join(','),
+    [visibleClips]
+  );
 
   useEffect(() => {
-    if (previewClip && !mediaTokens[previewClip.id]) {
-      void ensureClipMediaToken(previewClip.id).catch(() => undefined);
+    if (!visibleThumbClipIdsKey) return;
+    const clipIds = visibleThumbClipIdsKey.split(',').filter(Boolean);
+    void ensureBatchMediaTokens({ clipIds });
+  }, [visibleThumbClipIdsKey, ensureBatchMediaTokens]);
+
+  const previewClipId = previewClip?.id || '';
+  useEffect(() => {
+    if (previewClipId && !mediaTokens[previewClipId]) {
+      void ensureClipMediaToken(previewClipId).catch(() => undefined);
     }
-  }, [previewClip, mediaTokens, ensureClipMediaToken]);
+  }, [previewClipId, mediaTokens, ensureClipMediaToken]);
 
   const handleDownload = async (clip: ClipRecord) => {
     setActionError(null);
@@ -241,7 +262,7 @@ export function MyClipsPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-          {filteredClips.map((clip) => {
+          {visibleClips.map((clip) => {
             const statusTone = getStatusTone(clip.status);
             const pubTone = getStatusTone(clip.publishingStatus);
             const parentVideo = sourceMap.get(clip.sourceVideoId);
@@ -370,6 +391,32 @@ export function MyClipsPage() {
               </article>
             );
           })}
+        </div>
+      )}
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between pt-2">
+          <p className="text-xs text-slate-400 font-mono-tabular">
+            Page {safePage} of {totalPages} ({filteredClips.length} clips)
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 py-1.5 text-xs font-medium bg-[#12151B] border border-white/[0.08] rounded-md text-slate-200 disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-3 py-1.5 text-xs font-medium bg-[#12151B] border border-white/[0.08] rounded-md text-slate-200 disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
         </div>
       )}
 

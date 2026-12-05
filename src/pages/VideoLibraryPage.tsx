@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Film, Play, RefreshCw, Rocket, Scissors, Search, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useStudioData } from '../hooks/useStudioData';
@@ -22,7 +22,7 @@ export function VideoLibraryPage() {
     mediaTokens,
     serverHealth,
     automationSettings,
-    ensureMediaToken,
+    ensureBatchMediaTokens,
     retryVideoInspection,
     startHighlightGeneration,
     triggerAutoPipelineForVideo,
@@ -43,26 +43,37 @@ export function VideoLibraryPage() {
 
   const tz = settings?.timezone || 'Asia/Kolkata';
 
-  const filtered = sourceVideos.filter((v) => {
-    const matchesSearch =
-      !searchQuery.trim() ||
-      v.originalName.toLowerCase().includes(searchQuery.trim().toLowerCase());
-    const matchesStatus = statusFilter === 'all' || v.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return sourceVideos.filter((v) => {
+      const matchesSearch = !q || v.originalName.toLowerCase().includes(q);
+      const matchesStatus = statusFilter === 'all' || v.status === statusFilter;
+      return matchesSearch && matchesStatus;
+    });
+  }, [sourceVideos, searchQuery, statusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const pageItems = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const pageItems = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage]
+  );
 
-  // Ensure signed media tokens exist for thumbnails on the current page
+  const pageThumbIdsKey = useMemo(
+    () =>
+      pageItems
+        .filter((v) => Boolean(v.thumbnailPath))
+        .map((v) => v.id)
+        .join(','),
+    [pageItems]
+  );
+
+  // Ensure signed media tokens exist for thumbnails on the current page in one batched request
   useEffect(() => {
-    pageItems.forEach((v) => {
-      if (v.thumbnailPath && !mediaTokens[v.id]) {
-        void ensureMediaToken(v.id).catch(() => undefined);
-      }
-    });
-  }, [pageItems, mediaTokens, ensureMediaToken]);
+    if (!pageThumbIdsKey) return;
+    const videoIds = pageThumbIdsKey.split(',').filter(Boolean);
+    void ensureBatchMediaTokens({ videoIds });
+  }, [pageThumbIdsKey, ensureBatchMediaTokens]);
 
   const handleRetry = async (video: SourceVideo) => {
     setBusyId(video.id);

@@ -20,6 +20,7 @@ import {
   setServerScheduleStatus,
   signClipMediaAccess,
   signMediaAccess,
+  signMediaAccessBatch,
   signMusicMediaAccess,
   startAutomationPipelineForVideo,
   updateAutomationSettings,
@@ -110,6 +111,11 @@ interface StudioDataContextValue {
   ensureMediaToken: (videoId: string) => Promise<string>;
   ensureClipMediaToken: (clipId: string) => Promise<string>;
   ensureMusicMediaToken: (trackId: string) => Promise<string>;
+  ensureBatchMediaTokens: (payload: {
+    videoIds?: string[];
+    clipIds?: string[];
+    trackIds?: string[];
+  }) => Promise<Record<string, string>>;
   renderEditedClip: (
     clip: ClipRecord,
     payload: RenderClipRequest & { title: string; description?: string }
@@ -209,6 +215,14 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
   const syncedAutoPubRef = useRef<Set<string>>(new Set());
   const syncedAutoCompleteRef = useRef<Set<string>>(new Set());
   const reconcilingAutoRef = useRef(false);
+  const mediaTokensRef = useRef<Record<string, string>>({});
+  const inFlightTokenRef = useRef<Map<string, Promise<string>>>(new Map());
+  const failedTokenAtRef = useRef<Map<string, number>>(new Map());
+  const batchSigningRef = useRef(false);
+
+  useEffect(() => {
+    mediaTokensRef.current = mediaTokens;
+  }, [mediaTokens]);
 
   useEffect(() => {
     autoPipelineJobsRef.current = autoPipelineJobs;
@@ -606,37 +620,138 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
     };
   }, [authReady, user, refreshAutoPipelineJobs, syncSchedulesWithServer]);
 
-  const ensureMediaToken = useCallback(
-    async (videoId: string): Promise<string> => {
-      const existing = mediaTokens[videoId];
-      if (existing) return existing;
-      const token = await signMediaAccess(videoId);
-      setMediaTokens((prev) => ({ ...prev, [videoId]: token }));
-      return token;
-    },
-    [mediaTokens]
-  );
+  const ensureMediaToken = useCallback(async (videoId: string): Promise<string> => {
+    const existing = mediaTokensRef.current[videoId];
+    if (existing) return existing;
+    const inflightKey = `video:${videoId}`;
+    const inflight = inFlightTokenRef.current.get(inflightKey);
+    if (inflight) return inflight;
 
-  const ensureClipMediaToken = useCallback(
-    async (clipId: string): Promise<string> => {
-      const existing = mediaTokens[clipId];
-      if (existing) return existing;
-      const token = await signClipMediaAccess(clipId);
-      setMediaTokens((prev) => ({ ...prev, [clipId]: token }));
-      return token;
-    },
-    [mediaTokens]
-  );
+    const req = signMediaAccess(videoId)
+      .then((token) => {
+        mediaTokensRef.current = { ...mediaTokensRef.current, [videoId]: token };
+        setMediaTokens((prev) => (prev[videoId] === token ? prev : { ...prev, [videoId]: token }));
+        failedTokenAtRef.current.delete(inflightKey);
+        return token;
+      })
+      .catch((err) => {
+        failedTokenAtRef.current.set(inflightKey, Date.now());
+        throw err;
+      })
+      .finally(() => {
+        inFlightTokenRef.current.delete(inflightKey);
+      });
 
-  const ensureMusicMediaToken = useCallback(
-    async (trackId: string): Promise<string> => {
-      const existing = mediaTokens[trackId];
-      if (existing) return existing;
-      const token = await signMusicMediaAccess(trackId);
-      setMediaTokens((prev) => ({ ...prev, [trackId]: token }));
-      return token;
+    inFlightTokenRef.current.set(inflightKey, req);
+    return req;
+  }, []);
+
+  const ensureClipMediaToken = useCallback(async (clipId: string): Promise<string> => {
+    const existing = mediaTokensRef.current[clipId];
+    if (existing) return existing;
+    const inflightKey = `clip:${clipId}`;
+    const inflight = inFlightTokenRef.current.get(inflightKey);
+    if (inflight) return inflight;
+
+    const req = signClipMediaAccess(clipId)
+      .then((token) => {
+        mediaTokensRef.current = { ...mediaTokensRef.current, [clipId]: token };
+        setMediaTokens((prev) => (prev[clipId] === token ? prev : { ...prev, [clipId]: token }));
+        failedTokenAtRef.current.delete(inflightKey);
+        return token;
+      })
+      .catch((err) => {
+        failedTokenAtRef.current.set(inflightKey, Date.now());
+        throw err;
+      })
+      .finally(() => {
+        inFlightTokenRef.current.delete(inflightKey);
+      });
+
+    inFlightTokenRef.current.set(inflightKey, req);
+    return req;
+  }, []);
+
+  const ensureMusicMediaToken = useCallback(async (trackId: string): Promise<string> => {
+    const existing = mediaTokensRef.current[trackId];
+    if (existing) return existing;
+    const inflightKey = `track:${trackId}`;
+    const inflight = inFlightTokenRef.current.get(inflightKey);
+    if (inflight) return inflight;
+
+    const req = signMusicMediaAccess(trackId)
+      .then((token) => {
+        mediaTokensRef.current = { ...mediaTokensRef.current, [trackId]: token };
+        setMediaTokens((prev) => (prev[trackId] === token ? prev : { ...prev, [trackId]: token }));
+        failedTokenAtRef.current.delete(inflightKey);
+        return token;
+      })
+      .catch((err) => {
+        failedTokenAtRef.current.set(inflightKey, Date.now());
+        throw err;
+      })
+      .finally(() => {
+        inFlightTokenRef.current.delete(inflightKey);
+      });
+
+    inFlightTokenRef.current.set(inflightKey, req);
+    return req;
+  }, []);
+
+  const ensureBatchMediaTokens = useCallback(
+    async (payload: {
+      videoIds?: string[];
+      clipIds?: string[];
+      trackIds?: string[];
+    }): Promise<Record<string, string>> => {
+      if (batchSigningRef.current) return {};
+      const now = Date.now();
+      const COOLDOWN_MS = 30_000;
+
+      const filterMissing = (ids: string[] | undefined, prefix: string) =>
+        Array.from(new Set(ids || [])).filter((id) => {
+          if (!id || mediaTokensRef.current[id]) return false;
+          if (inFlightTokenRef.current.has(`${prefix}:${id}`)) return false;
+          const failedAt = failedTokenAtRef.current.get(`${prefix}:${id}`);
+          return !failedAt || now - failedAt > COOLDOWN_MS;
+        });
+
+      const videoIds = filterMissing(payload.videoIds, 'video');
+      const clipIds = filterMissing(payload.clipIds, 'clip');
+      const trackIds = filterMissing(payload.trackIds, 'track');
+
+      if (videoIds.length === 0 && clipIds.length === 0 && trackIds.length === 0) {
+        return {};
+      }
+
+      batchSigningRef.current = true;
+      try {
+        const tokens = await signMediaAccessBatch({ videoIds, clipIds, trackIds });
+        const entries = Object.entries(tokens);
+        if (entries.length > 0) {
+          mediaTokensRef.current = { ...mediaTokensRef.current, ...tokens };
+          setMediaTokens((prev) => ({ ...prev, ...tokens }));
+        }
+        for (const id of videoIds) {
+          if (!tokens[id]) failedTokenAtRef.current.set(`video:${id}`, now);
+        }
+        for (const id of clipIds) {
+          if (!tokens[id]) failedTokenAtRef.current.set(`clip:${id}`, now);
+        }
+        for (const id of trackIds) {
+          if (!tokens[id]) failedTokenAtRef.current.set(`track:${id}`, now);
+        }
+        return tokens;
+      } catch {
+        for (const id of videoIds) failedTokenAtRef.current.set(`video:${id}`, now);
+        for (const id of clipIds) failedTokenAtRef.current.set(`clip:${id}`, now);
+        for (const id of trackIds) failedTokenAtRef.current.set(`track:${id}`, now);
+        return {};
+      } finally {
+        batchSigningRef.current = false;
+      }
     },
-    [mediaTokens]
+    []
   );
 
   const runInspectionPipeline = useCallback(
@@ -1499,6 +1614,7 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
         ensureMediaToken,
         ensureClipMediaToken,
         ensureMusicMediaToken,
+        ensureBatchMediaTokens,
         renderEditedClip,
         updateClipThumbnailFrame,
         generateAndSaveClipMetadata,

@@ -27,6 +27,16 @@ function isTransientStatus(status: number): boolean {
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
+async function parseJsonSafe<T>(resp: globalThis.Response, fallbackLabel: string): Promise<T> {
+  const raw = await resp.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    const snippet = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(`${fallbackLabel} (HTTP ${resp.status}): ${snippet || 'Non-JSON response.'}`);
+  }
+}
+
 export async function uploadClipToYouTubeResumable(input: {
   uid: string;
   clipFilePath: string;
@@ -138,7 +148,10 @@ export async function uploadClipToYouTubeResumable(input: {
       }
 
       if (chunkResp.ok) {
-        uploadedVideoJson = (await chunkResp.json()) as { id?: string };
+        uploadedVideoJson = await parseJsonSafe<{ id?: string }>(
+          chunkResp,
+          'YouTube upload completion returned invalid JSON'
+        );
         offset += bytesRead;
         break;
       }
@@ -214,7 +227,7 @@ export async function fetchYouTubeChannelAnalytics(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
 
-  const channelData = (await channelResp.json()) as {
+  const channelData = await parseJsonSafe<{
     items?: Array<{
       id?: string;
       snippet?: { title?: string };
@@ -226,7 +239,7 @@ export async function fetchYouTubeChannelAnalytics(
       };
     }>;
     error?: { message?: string };
-  };
+  }>(channelResp, 'Unable to fetch YouTube channel statistics');
 
   if (!channelResp.ok) {
     throw new Error(channelData.error?.message || 'Unable to fetch YouTube channel statistics.');
@@ -241,18 +254,20 @@ export async function fetchYouTubeChannelAnalytics(
       `${YOUTUBE_VIDEOS_API}?part=snippet,statistics,status&id=${encodeURIComponent(uniqueIds.join(','))}`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    const videosData = (await videosResp.json()) as {
-      items?: Array<{
-        id?: string;
-        snippet?: {
-          title?: string;
-          publishedAt?: string;
-          thumbnails?: { medium?: { url?: string }; default?: { url?: string } };
-        };
-        status?: { privacyStatus?: string };
-        statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
-      }>;
-    };
+    const videosData = videosResp.ok
+      ? await parseJsonSafe<{
+          items?: Array<{
+            id?: string;
+            snippet?: {
+              title?: string;
+              publishedAt?: string;
+              thumbnails?: { medium?: { url?: string }; default?: { url?: string } };
+            };
+            status?: { privacyStatus?: string };
+            statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+          }>;
+        }>(videosResp, 'Unable to parse YouTube video analytics').catch(() => ({ items: [] }))
+      : { items: [] };
 
     if (videosResp.ok && videosData.items) {
       for (const item of videosData.items) {

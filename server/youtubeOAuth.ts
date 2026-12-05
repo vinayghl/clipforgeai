@@ -17,6 +17,16 @@ export const YOUTUBE_SCOPES = [
   'https://www.googleapis.com/auth/yt-analytics.readonly',
 ];
 
+async function parseJsonBodySafe<T>(resp: globalThis.Response, fallbackLabel: string): Promise<T> {
+  const raw = await resp.text();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    const snippet = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(`${fallbackLabel} (HTTP ${resp.status}): ${snippet || 'Non-JSON response.'}`);
+  }
+}
+
 function resolveStateSecret(): string {
   const explicit = process.env.OAUTH_STATE_SECRET?.trim();
   if (explicit) {
@@ -553,14 +563,14 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
       }),
     });
 
-    const tokenJson = (await tokenResp.json()) as {
+    const tokenJson = await parseJsonBodySafe<{
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
       scope?: string;
       error?: string;
       error_description?: string;
-    };
+    }>(tokenResp, 'Google OAuth token exchange failed');
 
     if (!tokenResp.ok || !tokenJson.access_token) {
       throw new Error(
@@ -573,7 +583,7 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
     const channelResp = await fetch(`${YOUTUBE_CHANNELS_URL}?part=snippet,statistics&mine=true`, {
       headers: { Authorization: `Bearer ${tokenJson.access_token}` },
     });
-    const channelJson = (await channelResp.json()) as {
+    const channelJson = await parseJsonBodySafe<{
       items?: Array<{
         id?: string;
         snippet?: {
@@ -591,7 +601,7 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
         };
       }>;
       error?: { message?: string };
-    };
+    }>(channelResp, 'YouTube channel lookup failed');
 
     if (!channelResp.ok) {
       throw new Error(channelJson.error?.message || 'Unable to query YouTube Data API v3.');
@@ -696,14 +706,14 @@ export async function handleYouTubeRefresh(req: AuthenticatedRequest, res: Respo
       }),
     });
 
-    const payload = (await resp.json()) as {
+    const payload = await parseJsonBodySafe<{
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
       scope?: string;
       error?: string;
       error_description?: string;
-    };
+    }>(resp, 'YouTube token refresh failed');
 
     if (!resp.ok || !payload.access_token) {
       if (payload.error === 'invalid_grant') {
@@ -809,14 +819,14 @@ export async function getValidYouTubeAccessToken(uid: string): Promise<{
     }),
   });
 
-  const payload = (await resp.json()) as {
+  const payload = await parseJsonBodySafe<{
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
     scope?: string;
     error?: string;
     error_description?: string;
-  };
+  }>(resp, 'YouTube token refresh failed');
 
   if (!resp.ok || !payload.access_token) {
     if (payload.error === 'invalid_grant') {

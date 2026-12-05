@@ -1,9 +1,14 @@
 import { ArrowRight, CheckCircle2, Film, Scissors, CalendarClock } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
+import { activeFirebaseProjectId } from '../services/firebase';
 import { BrandMark } from './BrandMark';
 
 export function AuthGate() {
   const { signInWithGoogle, signingIn, authError } = useAuth();
+  const isUnauthorizedDomain = Boolean(
+    authError && authError.includes('not authorized in Firebase Authentication')
+  );
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
 
   return (
     <div className="min-h-screen bg-[#0B0D10] text-slate-100 flex flex-col">
@@ -48,8 +53,21 @@ export function AuthGate() {
             </div>
 
             {authError && (
-              <div className="p-3.5 rounded-md bg-red-950/40 border border-red-500/30 text-xs text-red-300">
-                {authError}
+              <div className="p-3.5 rounded-md bg-red-950/40 border border-red-500/30 text-xs text-red-200 space-y-2">
+                <p>{authError}</p>
+                {isUnauthorizedDomain && (
+                  <div className="pt-1 border-t border-red-500/20 text-[11px] text-red-200/85 space-y-1 leading-relaxed">
+                    <p>
+                      Active Firebase project: <code className="font-mono-tabular text-white">{activeFirebaseProjectId}</code>
+                    </p>
+                    <p>
+                      1. If you own this Firebase project, add <code className="font-mono-tabular text-white">{currentHost}</code> under Firebase Console → Authentication → Settings → Authorized domains.
+                    </p>
+                    <p>
+                      2. If this is the default AI Studio preview project and you don&apos;t have console access to it, create your own Firebase project, enable Google Sign-In + Firestore, add <code className="font-mono-tabular text-white">{currentHost}</code> to Authorized domains, set <code className="font-mono-tabular text-white">VITE_FIREBASE_*</code> and <code className="font-mono-tabular text-white">FIREBASE_PROJECT_ID</code> in Render Environment Variables, and redeploy with &ldquo;Clear build cache &amp; deploy&rdquo;.
+                    </p>
+                  </div>
+                )}
               </div>
             )}
           </div>

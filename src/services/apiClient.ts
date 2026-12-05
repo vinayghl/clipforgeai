@@ -57,21 +57,112 @@ async function getAuthHeader(forceRefresh = false): Promise<string> {
   return `Bearer ${token}`;
 }
 
-export async function fetchServerHealth(): Promise<ServerHealthResponse> {
-  const res = await fetch('/api/health');
-  if (!res.ok) {
-    throw new Error('Backend server health check failed.');
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function summarizeNonJsonBody(rawText: string, status: number, fallbackError: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return status === 429
+      ? 'Rate limit exceeded (429). Please wait a few seconds and try again.'
+      : `${fallbackError} (HTTP ${status})`;
   }
-  return res.json() as Promise<ServerHealthResponse>;
+  if (status === 429 || /rate\s*exceeded|too many requests/i.test(trimmed)) {
+    return 'Server rate limit reached (429). Please wait a few seconds and try again.';
+  }
+  const stripped = trimmed
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const snippet = (stripped || trimmed).slice(0, 160);
+  return `${fallbackError} (HTTP ${status}): ${snippet}`;
+}
+
+async function parseJsonSafe<T>(res: Response, fallbackError: string): Promise<T & { error?: string }> {
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as T & { error?: string };
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    } catch {
+      // Non-JSON response body (e.g., plain text "Rate exceeded." or HTML proxy error)
+    }
+  }
+  throw new Error(summarizeNonJsonBody(rawText, res.status, fallbackError));
+}
+
+function parseRetryAfterMs(headerVal: string | null, attempt: number): number {
+  if (headerVal) {
+    const asSeconds = Number(headerVal);
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      return Math.min(10_000, Math.max(500, asSeconds * 1000));
+    }
+  }
+  const base = 750 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 350);
+  return Math.min(8000, base + jitter);
+}
+
+async function fetchJsonSafe<T>(
+  url: string,
+  init: RequestInit,
+  fallbackError: string,
+  options?: { retryOn429?: boolean; maxRetries?: number }
+): Promise<T> {
+  const retryOn429 = options?.retryOn429 ?? false;
+  const maxRetries = retryOn429 ? (options?.maxRetries ?? 2) : 0;
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const res = await fetch(url, init);
+    if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
+      await res.text().catch(() => '');
+      await waitMs(parseRetryAfterMs(res.headers.get('Retry-After'), attempt));
+      continue;
+    }
+
+    try {
+      const data = await parseJsonSafe<T>(res, fallbackError);
+      if (!res.ok) {
+        throw new Error(data.error || `${fallbackError} (HTTP ${res.status})`);
+      }
+      return data;
+    } catch (err) {
+      lastError = err;
+      throw err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(fallbackError);
+}
+
+async function fetchExpectOkSafe(url: string, init: RequestInit, fallbackError: string): Promise<void> {
+  const res = await fetch(url, init);
+  if (res.ok) return;
+  const data = await parseJsonSafe<{ error?: string }>(res, fallbackError).catch((err) => {
+    throw err;
+  });
+  throw new Error(data.error || `${fallbackError} (HTTP ${res.status})`);
+}
+
+export async function fetchServerHealth(): Promise<ServerHealthResponse> {
+  return fetchJsonSafe<ServerHealthResponse>(
+    '/api/health',
+    {},
+    'Backend server health check failed.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export interface UploadTaskHandle {
   promise: Promise<UploadVideoResponse>;
   abort: () => void;
-}
-
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function uploadSingleChunk(
@@ -106,7 +197,11 @@ function uploadSingleChunk(
         const parsed = JSON.parse(xhr.responseText || '{}') as { error?: string };
         serverErr = parsed.error || '';
       } catch {
-        // Non-JSON proxy error
+        serverErr = summarizeNonJsonBody(
+          xhr.responseText || '',
+          xhr.status,
+          'Chunk upload failed'
+        );
       }
       const err = new Error(serverErr || `Chunk upload failed with status ${xhr.status}.`) as Error & {
         status?: number;
@@ -164,7 +259,7 @@ export function uploadVideoWithProgress(
               reject(new Error(parsed.error || `Upload failed with status ${xhr.status}.`));
             }
           } catch {
-            reject(new Error(`Upload failed with status ${xhr.status}.`));
+            reject(new Error(summarizeNonJsonBody(xhr.responseText || '', xhr.status, 'Upload failed')));
           }
         };
 
@@ -213,30 +308,30 @@ export function uploadVideoWithProgress(
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
     let authorization = await getAuthHeader();
 
-    const initRes = await fetch('/api/videos/upload/init', {
-      method: 'POST',
-      signal: abortController.signal,
-      headers: {
-        Authorization: authorization,
-        'Content-Type': 'application/json',
+    const initPayload = await fetchJsonSafe<{ uploadId?: string }>(
+      '/api/videos/upload/init',
+      {
+        method: 'POST',
+        signal: abortController.signal,
+        headers: {
+          Authorization: authorization,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          videoId,
+          filename: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          fileSize: file.size,
+          chunkSize: CHUNK_SIZE_BYTES,
+          totalChunks,
+          autoStart: options?.autoStart !== false,
+        }),
       },
-      body: JSON.stringify({
-        videoId,
-        filename: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        fileSize: file.size,
-        chunkSize: CHUNK_SIZE_BYTES,
-        totalChunks,
-        autoStart: options?.autoStart !== false,
-      }),
-    });
-
-    const initPayload = (await initRes.json().catch(() => ({}))) as {
-      uploadId?: string;
-      error?: string;
-    };
-    if (!initRes.ok || !initPayload.uploadId) {
-      throw new Error(initPayload.error || `Failed to initialize chunked upload (${initRes.status}).`);
+      'Failed to initialize chunked upload.',
+      { retryOn429: true, maxRetries: 2 }
+    );
+    if (!initPayload.uploadId) {
+      throw new Error('Failed to initialize chunked upload.');
     }
 
     activeUploadId = initPayload.uploadId;
@@ -312,20 +407,21 @@ export function uploadVideoWithProgress(
       }
 
       authorization = await getAuthHeader();
-      const completeRes = await fetch(`/api/videos/upload/complete/${encodeURIComponent(activeUploadId)}`, {
-        method: 'POST',
-        signal: abortController.signal,
-        headers: {
-          Authorization: authorization,
-          'Content-Type': 'application/json',
+      const completePayload = await fetchJsonSafe<UploadVideoResponse>(
+        `/api/videos/upload/complete/${encodeURIComponent(activeUploadId)}`,
+        {
+          method: 'POST',
+          signal: abortController.signal,
+          headers: {
+            Authorization: authorization,
+            'Content-Type': 'application/json',
+          },
         },
-      });
-
-      const completePayload = (await completeRes.json().catch(() => ({}))) as UploadVideoResponse & {
-        error?: string;
-      };
-      if (!completeRes.ok || !completePayload.videoId) {
-        throw new Error(completePayload.error || `Failed to finalize upload (${completeRes.status}).`);
+        'Failed to finalize upload.',
+        { retryOn429: true, maxRetries: 2 }
+      );
+      if (!completePayload.videoId) {
+        throw new Error('Failed to finalize upload.');
       }
 
       onProgress(file.size, file.size, 100);
@@ -358,85 +454,110 @@ export function uploadVideoWithProgress(
 
 export async function inspectUploadedVideo(videoId: string): Promise<InspectVideoResponse> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/inspect`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<InspectVideoResponse>(
+    `/api/videos/${encodeURIComponent(videoId)}/inspect`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
     },
-  });
-
-  const data = (await res.json()) as InspectVideoResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to inspect video metadata.');
-  }
-  return data;
+    'Failed to inspect video metadata.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export async function signMediaAccess(videoId: string): Promise<string> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/media/sign', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  const data = await fetchJsonSafe<{ mediaToken?: string }>(
+    '/api/media/sign',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ videoId }),
     },
-    body: JSON.stringify({ videoId }),
-  });
-
-  const data = (await res.json()) as { mediaToken?: string; error?: string };
-  if (!res.ok || !data.mediaToken) {
-    throw new Error(data.error || 'Unable to authorize video playback.');
+    'Unable to authorize video playback.',
+    { retryOn429: true, maxRetries: 2 }
+  );
+  if (!data.mediaToken) {
+    throw new Error('Unable to authorize video playback.');
   }
   return data.mediaToken;
 }
 
 export async function signClipMediaAccess(clipId: string): Promise<string> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/media/sign', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  const data = await fetchJsonSafe<{ mediaToken?: string }>(
+    '/api/media/sign',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ clipId }),
     },
-    body: JSON.stringify({ clipId }),
-  });
-
-  const data = (await res.json()) as { mediaToken?: string; error?: string };
-  if (!res.ok || !data.mediaToken) {
-    throw new Error(data.error || 'Unable to authorize clip playback.');
+    'Unable to authorize clip playback.',
+    { retryOn429: true, maxRetries: 2 }
+  );
+  if (!data.mediaToken) {
+    throw new Error('Unable to authorize clip playback.');
   }
   return data.mediaToken;
 }
 
+export async function signMediaAccessBatch(payload: {
+  videoIds?: string[];
+  clipIds?: string[];
+  trackIds?: string[];
+}): Promise<Record<string, string>> {
+  const authorization = await getAuthHeader();
+  const data = await fetchJsonSafe<{ tokens?: Record<string, string> }>(
+    '/api/media/sign-batch',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    },
+    'Unable to authorize media playback.',
+    { retryOn429: true, maxRetries: 2 }
+  );
+  return data.tokens && typeof data.tokens === 'object' ? data.tokens : {};
+}
+
 export async function deleteServerVideo(videoId: string): Promise<void> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: authorization,
+  await fetchExpectOkSafe(
+    `/api/videos/${encodeURIComponent(videoId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: authorization,
+      },
     },
-  });
-
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Failed to remove video file from server storage.');
-  }
+    'Failed to remove video file from server storage.'
+  );
 }
 
 export async function deleteServerClip(clipId: string): Promise<void> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: authorization,
+  await fetchExpectOkSafe(
+    `/api/clips/${encodeURIComponent(clipId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: authorization,
+      },
     },
-  });
-
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Failed to delete clip file from server storage.');
-  }
+    'Failed to delete clip file from server storage.'
+  );
 }
 
 export interface TranscriptSegment {
@@ -479,39 +600,36 @@ export async function processVideoHighlights(
   options?: { maxClips?: number; regenerate?: boolean; subtitleStyle?: SubtitleStyle }
 ): Promise<HighlightJobSnapshot> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/videos/${encodeURIComponent(videoId)}/process-highlights`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<HighlightJobSnapshot>(
+    `/api/videos/${encodeURIComponent(videoId)}/process-highlights`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        maxClips: options?.maxClips ?? 5,
+        regenerate: Boolean(options?.regenerate),
+        subtitleStyle: options?.subtitleStyle ?? 'clean',
+      }),
     },
-    body: JSON.stringify({
-      maxClips: options?.maxClips ?? 5,
-      regenerate: Boolean(options?.regenerate),
-      subtitleStyle: options?.subtitleStyle ?? 'clean',
-    }),
-  });
-
-  const data = (await res.json()) as HighlightJobSnapshot & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to start AI highlight detection job.');
-  }
-  return data;
+    'Failed to start AI highlight detection job.'
+  );
 }
 
 export async function fetchHighlightJob(jobId: string): Promise<HighlightJobSnapshot> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
-    headers: {
-      Authorization: authorization,
+  return fetchJsonSafe<HighlightJobSnapshot>(
+    `/api/jobs/${encodeURIComponent(jobId)}`,
+    {
+      headers: {
+        Authorization: authorization,
+      },
     },
-  });
-
-  const data = (await res.json()) as HighlightJobSnapshot & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to fetch highlight job progress.');
-  }
-  return data;
+    'Failed to fetch highlight job progress.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export interface YouTubeChannelSummary {
@@ -544,53 +662,48 @@ export async function fetchYouTubeStatus(): Promise<YouTubeStatusResponse> {
   const authorization = await getAuthHeader();
   const originParam =
     typeof window !== 'undefined' ? `?origin=${encodeURIComponent(window.location.origin)}` : '';
-  const res = await fetch(`/api/youtube/status${originParam}`, {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as YouTubeStatusResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to load YouTube connection status.');
-  }
-  return data;
+  return fetchJsonSafe<YouTubeStatusResponse>(
+    `/api/youtube/status${originParam}`,
+    { headers: { Authorization: authorization } },
+    'Failed to load YouTube connection status.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export async function fetchYouTubeAuthUrl(): Promise<YouTubeAuthUrlResponse> {
   const authorization = await getAuthHeader();
   const originParam =
     typeof window !== 'undefined' ? `?origin=${encodeURIComponent(window.location.origin)}` : '';
-  const res = await fetch(`/api/youtube/auth-url${originParam}`, {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as YouTubeAuthUrlResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to initialize Google YouTube OAuth URL.');
-  }
-  return data;
+  return fetchJsonSafe<YouTubeAuthUrlResponse>(
+    `/api/youtube/auth-url${originParam}`,
+    { headers: { Authorization: authorization } },
+    'Failed to initialize Google YouTube OAuth URL.',
+    { retryOn429: true, maxRetries: 1 }
+  );
 }
 
 export async function refreshYouTubeToken(): Promise<YouTubeStatusResponse> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/youtube/refresh', {
-    method: 'POST',
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as YouTubeStatusResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to refresh YouTube access token.');
-  }
-  return data;
+  return fetchJsonSafe<YouTubeStatusResponse>(
+    '/api/youtube/refresh',
+    {
+      method: 'POST',
+      headers: { Authorization: authorization },
+    },
+    'Failed to refresh YouTube access token.'
+  );
 }
 
 export async function disconnectYouTubeChannel(): Promise<void> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/youtube/disconnect', {
-    method: 'POST',
-    headers: { Authorization: authorization },
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Failed to disconnect YouTube account.');
-  }
+  await fetchExpectOkSafe(
+    '/api/youtube/disconnect',
+    {
+      method: 'POST',
+      headers: { Authorization: authorization },
+    },
+    'Failed to disconnect YouTube account.'
+  );
 }
 
 export interface RenderClipRequest {
@@ -625,19 +738,18 @@ export async function renderClipWithEffects(
   payload: RenderClipRequest
 ): Promise<RenderClipResponse> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/render`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<RenderClipResponse>(
+    `/api/clips/${encodeURIComponent(clipId)}/render`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as RenderClipResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to render vertical clip.');
-  }
-  return data;
+    'Failed to render vertical clip.'
+  );
 }
 
 export interface CaptureThumbnailResponse {
@@ -652,19 +764,18 @@ export async function captureClipThumbnail(
   timestampSeconds: number
 ): Promise<CaptureThumbnailResponse> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/thumbnail`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<CaptureThumbnailResponse>(
+    `/api/clips/${encodeURIComponent(clipId)}/thumbnail`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ timestampSeconds }),
     },
-    body: JSON.stringify({ timestampSeconds }),
-  });
-  const data = (await res.json()) as CaptureThumbnailResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to capture frame thumbnail.');
-  }
-  return data;
+    'Failed to capture frame thumbnail.'
+  );
 }
 
 export interface GeneratedYouTubeMetadata {
@@ -684,19 +795,19 @@ export async function generateClipYouTubeMetadata(
   }
 ): Promise<GeneratedYouTubeMetadata> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/metadata`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<GeneratedYouTubeMetadata>(
+    `/api/clips/${encodeURIComponent(clipId)}/metadata`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as GeneratedYouTubeMetadata & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to generate AI YouTube metadata.');
-  }
-  return data;
+    'Failed to generate AI YouTube metadata.',
+    { retryOn429: true, maxRetries: 1 }
+  );
 }
 
 export interface UploadMusicResponse {
@@ -713,49 +824,50 @@ export async function uploadMusicTrackFile(file: File, trackId: string): Promise
   formData.append('trackId', trackId);
   formData.append('track', file);
 
-  const res = await fetch('/api/music/upload', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
+  return fetchJsonSafe<UploadMusicResponse>(
+    '/api/music/upload',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+      },
+      body: formData,
     },
-    body: formData,
-  });
-
-  const data = (await res.json()) as UploadMusicResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to upload background music track.');
-  }
-  return data;
+    'Failed to upload background music track.'
+  );
 }
 
 export async function signMusicMediaAccess(trackId: string): Promise<string> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/media/sign', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  const data = await fetchJsonSafe<{ mediaToken?: string }>(
+    '/api/media/sign',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trackId }),
     },
-    body: JSON.stringify({ trackId }),
-  });
-
-  const data = (await res.json()) as { mediaToken?: string; error?: string };
-  if (!res.ok || !data.mediaToken) {
-    throw new Error(data.error || 'Unable to authorize audio preview.');
+    'Unable to authorize audio preview.',
+    { retryOn429: true, maxRetries: 2 }
+  );
+  if (!data.mediaToken) {
+    throw new Error('Unable to authorize audio preview.');
   }
   return data.mediaToken;
 }
 
 export async function deleteServerMusicTrack(trackId: string): Promise<void> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/music/${encodeURIComponent(trackId)}`, {
-    method: 'DELETE',
-    headers: { Authorization: authorization },
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Failed to delete music file from storage.');
-  }
+  await fetchExpectOkSafe(
+    `/api/music/${encodeURIComponent(trackId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: authorization },
+    },
+    'Failed to delete music file from storage.'
+  );
 }
 
 export interface PublishYouTubeResponse {
@@ -775,19 +887,18 @@ export async function publishClipToYouTube(
   }
 ): Promise<PublishYouTubeResponse> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}/publish`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<PublishYouTubeResponse>(
+    `/api/clips/${encodeURIComponent(clipId)}/publish`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as PublishYouTubeResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to publish clip to YouTube.');
-  }
-  return data;
+    'Failed to publish clip to YouTube.'
+  );
 }
 
 export interface ServerScheduleItem {
@@ -816,14 +927,12 @@ export interface ServerScheduleState {
 
 export async function fetchServerSchedules(): Promise<ServerScheduleState> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/schedules', {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as ServerScheduleState & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to load server schedules.');
-  }
-  return data;
+  return fetchJsonSafe<ServerScheduleState>(
+    '/api/schedules',
+    { headers: { Authorization: authorization } },
+    'Failed to load server schedules.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export async function upsertServerSchedule(payload: {
@@ -837,19 +946,18 @@ export async function upsertServerSchedule(payload: {
   timezone: string;
 }): Promise<ServerScheduleItem> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/schedules', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<ServerScheduleItem>(
+    '/api/schedules',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as ServerScheduleItem & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to schedule clip on server.');
-  }
-  return data;
+    'Failed to schedule clip on server.'
+  );
 }
 
 export async function updateServerScheduleSettings(payload: {
@@ -857,19 +965,18 @@ export async function updateServerScheduleSettings(payload: {
   autoPublishPaused?: boolean;
 }): Promise<ServerScheduleState> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/schedules/settings', {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<ServerScheduleState>(
+    '/api/schedules/settings',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as ServerScheduleState & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to sync scheduler settings.');
-  }
-  return data;
+    'Failed to sync scheduler settings.'
+  );
 }
 
 export async function setServerScheduleStatus(
@@ -877,31 +984,30 @@ export async function setServerScheduleStatus(
   status: 'scheduled' | 'paused' | 'cancelled'
 ): Promise<ServerScheduleItem> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}/status`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<ServerScheduleItem>(
+    `/api/schedules/${encodeURIComponent(scheduleId)}/status`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ status }),
     },
-    body: JSON.stringify({ status }),
-  });
-  const data = (await res.json()) as ServerScheduleItem & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to update schedule status.');
-  }
-  return data;
+    'Failed to update schedule status.'
+  );
 }
 
 export async function deleteServerSchedule(scheduleId: string): Promise<void> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}`, {
-    method: 'DELETE',
-    headers: { Authorization: authorization },
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Failed to remove schedule from server.');
-  }
+  await fetchExpectOkSafe(
+    `/api/schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: authorization },
+    },
+    'Failed to remove schedule from server.'
+  );
 }
 
 export interface YouTubeChannelAnalyticsSummary {
@@ -948,13 +1054,12 @@ export async function fetchYouTubeLiveAnalytics(
 ): Promise<YouTubeLiveAnalyticsResponse> {
   const authorization = await getAuthHeader();
   const queryParam = videoIds.length > 0 ? `?videoIds=${encodeURIComponent(videoIds.join(','))}` : '';
-  const res = await fetch(`/api/youtube/analytics${queryParam}`, {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as RawYouTubeAnalyticsPayload;
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to fetch live YouTube analytics.');
-  }
+  const data = await fetchJsonSafe<RawYouTubeAnalyticsPayload>(
+    `/api/youtube/analytics${queryParam}`,
+    { headers: { Authorization: authorization } },
+    'Failed to fetch live YouTube analytics.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 
   const parsedSyncedMs = data.syncedAt ? Date.parse(data.syncedAt) : NaN;
   const fetchedAt =
@@ -986,44 +1091,40 @@ export async function fetchYouTubeLiveAnalytics(
 
 export async function fetchAutomationSettings(): Promise<AutomationSettings> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/automation/settings', {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as AutomationSettings & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to fetch automation settings.');
-  }
-  return data;
+  return fetchJsonSafe<AutomationSettings>(
+    '/api/automation/settings',
+    { headers: { Authorization: authorization } },
+    'Failed to fetch automation settings.',
+    { retryOn429: true, maxRetries: 2 }
+  );
 }
 
 export async function updateAutomationSettings(
   patch: Partial<AutomationSettings>
 ): Promise<AutomationSettings> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/automation/settings', {
-    method: 'PUT',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<AutomationSettings>(
+    '/api/automation/settings',
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(patch),
     },
-    body: JSON.stringify(patch),
-  });
-  const data = (await res.json()) as AutomationSettings & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to save automation settings.');
-  }
-  return data;
+    'Failed to save automation settings.'
+  );
 }
 
 export async function fetchAutomationJobs(): Promise<AutoPipelineJob[]> {
   const authorization = await getAuthHeader();
-  const res = await fetch('/api/automation/jobs', {
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as { jobs?: AutoPipelineJob[]; error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to load automation pipeline status.');
-  }
+  const data = await fetchJsonSafe<{ jobs?: AutoPipelineJob[] }>(
+    '/api/automation/jobs',
+    { headers: { Authorization: authorization } },
+    'Failed to load automation pipeline status.',
+    { retryOn429: true, maxRetries: 2 }
+  );
   return Array.isArray(data.jobs) ? data.jobs : [];
 }
 
@@ -1032,32 +1133,30 @@ export async function startAutomationPipelineForVideo(
   originalName?: string
 ): Promise<AutoPipelineJob> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(videoId)}/start`, {
-    method: 'POST',
-    headers: {
-      Authorization: authorization,
-      'Content-Type': 'application/json',
+  return fetchJsonSafe<AutoPipelineJob>(
+    `/api/automation/jobs/${encodeURIComponent(videoId)}/start`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ originalName }),
     },
-    body: JSON.stringify({ originalName }),
-  });
-  const data = (await res.json()) as AutoPipelineJob & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to start autonomous pipeline.');
-  }
-  return data;
+    'Failed to start autonomous pipeline.'
+  );
 }
 
 export async function retryAutomationPipelineJob(jobId: string): Promise<AutoPipelineJob> {
   const authorization = await getAuthHeader();
-  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(jobId)}/retry`, {
-    method: 'POST',
-    headers: { Authorization: authorization },
-  });
-  const data = (await res.json()) as AutoPipelineJob & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to retry automation pipeline job.');
-  }
-  return data;
+  return fetchJsonSafe<AutoPipelineJob>(
+    `/api/automation/jobs/${encodeURIComponent(jobId)}/retry`,
+    {
+      method: 'POST',
+      headers: { Authorization: authorization },
+    },
+    'Failed to retry automation pipeline job.'
+  );
 }
 
 

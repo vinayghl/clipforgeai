@@ -27,23 +27,25 @@ export function VideoPreviewModal({ video, onClose }: VideoPreviewModalProps) {
 
   const liveVideo = video ? sourceVideos.find((v) => v.id === video.id) || video : null;
 
+  const liveVideoId = liveVideo?.id || '';
+
   useEffect(() => {
-    if (!liveVideo) {
+    if (!liveVideoId) {
       setToken('');
       setActionError(null);
       return;
     }
-    const cached = mediaTokens[liveVideo.id];
+    const cached = mediaTokens[liveVideoId];
     if (cached) {
       setToken(cached);
       return;
     }
     setLoadingToken(true);
-    ensureMediaToken(liveVideo.id)
+    ensureMediaToken(liveVideoId)
       .then((t) => setToken(t))
       .catch((err) => setActionError(err instanceof Error ? err.message : 'Failed to load video stream.'))
       .finally(() => setLoadingToken(false));
-  }, [liveVideo, mediaTokens, ensureMediaToken]);
+  }, [liveVideoId, mediaTokens, ensureMediaToken]);
 
   if (!liveVideo) return null;
 
