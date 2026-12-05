@@ -1,5 +1,12 @@
 import React, { Component, createContext, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { auth, googleProvider } from '../services/firebase';
 import { ensureUserSettings, upsertUserProfile } from '../services/firestoreService';
 
@@ -14,6 +21,26 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function formatFirebaseAuthError(err: unknown): string {
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  const rawMessage = err instanceof Error ? err.message : 'Google sign-in failed.';
+
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Sign-in popup was blocked by your browser. Allow popups for this site and try again.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in window was closed before completing authentication.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error communicating with Google Authentication. Check your connection and try again.';
+  }
+  return rawMessage;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -21,6 +48,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [signingIn, setSigningIn] = useState(false);
 
   useEffect(() => {
+    void getRedirectResult(auth).catch((err) => {
+      const msg = formatFirebaseAuthError(err);
+      if (msg) setAuthError(msg);
+    });
+
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {
@@ -42,8 +74,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      setAuthError(msg);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      const isTopLevelWindow = typeof window !== 'undefined' && window.self === window.top;
+      if (code === 'auth/popup-blocked' && isTopLevelWindow) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirErr) {
+          setAuthError(formatFirebaseAuthError(redirErr));
+          return;
+        }
+      }
+      setAuthError(formatFirebaseAuthError(err));
     } finally {
       setSigningIn(false);
     }

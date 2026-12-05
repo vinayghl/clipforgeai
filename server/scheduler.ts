@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isValidId } from './auth.ts';
+import { DATA_PATHS } from './paths.ts';
 import {
   findDuplicatePublishedClip,
   getAutomationSettings,
@@ -47,10 +48,12 @@ interface UserScheduleState {
 
 export type ScheduleCompletionListener = (item: ServerScheduleItem) => Promise<void> | void;
 
-const SCHEDULE_DIR = path.resolve(process.cwd(), './data/schedules');
 let schedulerTimer: NodeJS.Timeout | null = null;
 let tickInFlight = false;
 let completionListener: ScheduleCompletionListener | null = null;
+let hasScheduledHint = true;
+let lastIdleScanMs = 0;
+const publishingClipLocks = new Set<string>();
 
 export function setScheduleCompletionListener(listener: ScheduleCompletionListener): void {
   completionListener = listener;
@@ -60,8 +63,9 @@ function getUserScheduleFile(uid: string): string {
   if (!isValidId(uid)) {
     throw new Error('Invalid uid.');
   }
-  const resolved = path.resolve(SCHEDULE_DIR, `${uid}.json`);
-  if (!resolved.startsWith(SCHEDULE_DIR + path.sep)) {
+  const root = DATA_PATHS.scheduleDir;
+  const resolved = path.resolve(root, `${uid}.json`);
+  if (!resolved.startsWith(root + path.sep)) {
     throw new Error('Path traversal rejected.');
   }
   return resolved;
@@ -72,7 +76,7 @@ async function readUserScheduleState(uid: string): Promise<UserScheduleState> {
   if (!fs.existsSync(filePath)) {
     return {
       uid,
-      dailyLimit: 5,
+      dailyLimit: 100,
       autoPublishPaused: false,
       items: [],
     };
@@ -82,9 +86,12 @@ async function readUserScheduleState(uid: string): Promise<UserScheduleState> {
 }
 
 async function writeUserScheduleState(state: UserScheduleState): Promise<void> {
-  await fsp.mkdir(SCHEDULE_DIR, { recursive: true });
+  await fsp.mkdir(DATA_PATHS.scheduleDir, { recursive: true });
   const filePath = getUserScheduleFile(state.uid);
   await fsp.writeFile(filePath, JSON.stringify(state, null, 2), 'utf8');
+  if (state.items.some((x) => x.status === 'scheduled')) {
+    hasScheduledHint = true;
+  }
 }
 
 export async function listUserSchedules(uid: string): Promise<UserScheduleState> {
@@ -97,7 +104,7 @@ export async function updateUserScheduleSettings(
 ): Promise<UserScheduleState> {
   const state = await readUserScheduleState(uid);
   if (typeof settings.dailyLimit === 'number' && Number.isFinite(settings.dailyLimit)) {
-    state.dailyLimit = Math.min(25, Math.max(1, Math.round(settings.dailyLimit)));
+    state.dailyLimit = Math.min(250, Math.max(1, Math.round(settings.dailyLimit)));
   }
   if (typeof settings.autoPublishPaused === 'boolean') {
     state.autoPublishPaused = settings.autoPublishPaused;
@@ -117,6 +124,7 @@ export async function upsertServerScheduleItem(item: ServerScheduleItem): Promis
   } else {
     state.items.unshift(item);
   }
+  hasScheduledHint = true;
   await writeUserScheduleState(state);
   return item;
 }
@@ -137,6 +145,9 @@ export async function updateServerScheduleStatus(
   entry.status = status;
   entry.errorMessage = status === 'scheduled' ? '' : entry.errorMessage;
   entry.updatedAt = new Date().toISOString();
+  if (status === 'scheduled') {
+    hasScheduledHint = true;
+  }
   await writeUserScheduleState(state);
   return entry;
 }
@@ -169,11 +180,23 @@ function isRetryableYouTubeFailure(message: string): { retryable: boolean; delay
 
 export async function runDueScheduledPublications(storage: StorageProvider): Promise<void> {
   if (tickInFlight) return;
+  const nowCheck = Date.now();
+  if (!hasScheduledHint && nowCheck - lastIdleScanMs < 60_000) {
+    return;
+  }
+
   tickInFlight = true;
+  let foundPendingSchedule = false;
 
   try {
-    if (!fs.existsSync(SCHEDULE_DIR)) return;
-    const files = await fsp.readdir(SCHEDULE_DIR);
+    const dir = DATA_PATHS.scheduleDir;
+    if (!fs.existsSync(dir)) {
+      hasScheduledHint = false;
+      lastIdleScanMs = nowCheck;
+      return;
+    }
+
+    const files = await fsp.readdir(dir);
     const nowMs = Date.now();
 
     for (const file of files) {
@@ -182,91 +205,108 @@ export async function runDueScheduledPublications(storage: StorageProvider): Pro
       if (!isValidId(uid)) continue;
 
       const state = await readUserScheduleState(uid).catch(() => null);
-      if (!state || state.autoPublishPaused) continue;
+      if (!state) continue;
+
+      if (state.items.some((i) => i.status === 'scheduled')) {
+        foundPendingSchedule = true;
+      }
+      if (state.autoPublishPaused) continue;
 
       const autoSettings = await getAutomationSettings(uid);
-      const effectiveDailyLimit = Math.min(state.dailyLimit, autoSettings.dailyLimit);
+      const effectiveDailyLimit = autoSettings.unlimitedDailyPublish
+        ? 250
+        : Math.min(state.dailyLimit, autoSettings.dailyLimit);
       let publishedToday = countPublishedToday(state.items, nowMs);
 
       for (const item of state.items) {
-        if (publishedToday >= effectiveDailyLimit) break;
+        if (!autoSettings.unlimitedDailyPublish && publishedToday >= effectiveDailyLimit) break;
         if (item.status !== 'scheduled') continue;
 
         const targetMs = Date.parse(item.scheduledFor);
         if (!Number.isFinite(targetMs) || targetMs > nowMs) continue;
 
-        // Prevent duplicate uploads across restarts or manual publishes
-        const dup = await findDuplicatePublishedClip(uid, item.clipId, item.sourceKey || '');
-        if (dup) {
-          item.status = 'published';
-          item.youtubeVideoId = dup.youtubeVideoId;
-          item.watchUrl = dup.watchUrl;
-          item.errorMessage = '';
+        const clipLockKey = `${uid}:${item.clipId}`;
+        if (publishingClipLocks.has(clipLockKey)) continue;
+        publishingClipLocks.add(clipLockKey);
+
+        try {
+          const dup = await findDuplicatePublishedClip(uid, item.clipId, item.sourceKey || '');
+          if (dup) {
+            item.status = 'published';
+            item.youtubeVideoId = dup.youtubeVideoId;
+            item.watchUrl = dup.watchUrl;
+            item.errorMessage = '';
+            item.updatedAt = new Date().toISOString();
+            await writeUserScheduleState(state);
+            if (completionListener) {
+              await completionListener(item);
+            }
+            continue;
+          }
+
+          item.status = 'publishing';
           item.updatedAt = new Date().toISOString();
+          await writeUserScheduleState(state);
+
+          try {
+            const clipFilePath = await storage.findUserClipFile(uid, item.clipId);
+            if (!clipFilePath) {
+              throw new Error('Rendered clip file missing from server storage.');
+            }
+            const thumbPath = await storage.findUserThumbnailFile(uid, item.clipId);
+            const result = await uploadClipToYouTubeResumable({
+              uid,
+              clipFilePath,
+              thumbnailPath: thumbPath || undefined,
+              title: item.title,
+              description: item.description,
+              tags: item.tags,
+              privacyStatus: item.privacyStatus,
+            });
+
+            await recordPublishedClip(uid, {
+              clipId: item.clipId,
+              sourceKey: item.sourceKey || item.clipId,
+              youtubeVideoId: result.youtubeVideoId,
+              watchUrl: result.watchUrl,
+              publishedAtMs: Date.now(),
+            });
+
+            item.status = 'published';
+            item.youtubeVideoId = result.youtubeVideoId;
+            item.watchUrl = result.watchUrl;
+            item.errorMessage = '';
+            item.updatedAt = new Date().toISOString();
+            publishedToday += 1;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Scheduled YouTube upload failed.';
+            const nextRetries = (item.retryCount ?? 0) + 1;
+            const retryCheck = isRetryableYouTubeFailure(msg);
+            if (retryCheck.retryable && nextRetries <= 5) {
+              item.status = 'scheduled';
+              item.retryCount = nextRetries;
+              item.scheduledFor = new Date(Date.now() + retryCheck.delayMs).toISOString();
+              item.errorMessage = `${msg} (Retry ${nextRetries} scheduled)`;
+            } else {
+              item.status = 'failed';
+              item.retryCount = nextRetries;
+              item.errorMessage = msg;
+            }
+            item.updatedAt = new Date().toISOString();
+          }
+
           await writeUserScheduleState(state);
           if (completionListener) {
             await completionListener(item);
           }
-          continue;
-        }
-
-        item.status = 'publishing';
-        item.updatedAt = new Date().toISOString();
-        await writeUserScheduleState(state);
-
-        try {
-          const clipFilePath = await storage.findUserClipFile(uid, item.clipId);
-          if (!clipFilePath) {
-            throw new Error('Rendered clip file missing from server storage.');
-          }
-          const thumbPath = storage.getClipThumbnailPath(uid, item.clipId);
-          const result = await uploadClipToYouTubeResumable({
-            uid,
-            clipFilePath,
-            thumbnailPath: fs.existsSync(thumbPath) ? thumbPath : null,
-            title: item.title,
-            description: item.description,
-            tags: item.tags,
-            privacyStatus: item.privacyStatus,
-          });
-
-          await recordPublishedClip(uid, {
-            clipId: item.clipId,
-            sourceKey: item.sourceKey || item.clipId,
-            youtubeVideoId: result.youtubeVideoId,
-            watchUrl: result.watchUrl,
-            publishedAtMs: Date.now(),
-          });
-
-          item.status = 'published';
-          item.youtubeVideoId = result.youtubeVideoId;
-          item.watchUrl = result.watchUrl;
-          item.errorMessage = '';
-          item.updatedAt = new Date().toISOString();
-          publishedToday += 1;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Scheduled YouTube upload failed.';
-          const nextRetries = (item.retryCount ?? 0) + 1;
-          const retryCheck = isRetryableYouTubeFailure(msg);
-          if (retryCheck.retryable && nextRetries <= 5) {
-            item.status = 'scheduled';
-            item.retryCount = nextRetries;
-            item.scheduledFor = new Date(Date.now() + retryCheck.delayMs).toISOString();
-            item.errorMessage = `${msg} (Retry ${nextRetries} scheduled)`;
-          } else {
-            item.status = 'failed';
-            item.retryCount = nextRetries;
-            item.errorMessage = msg;
-          }
-          item.updatedAt = new Date().toISOString();
-        }
-
-        await writeUserScheduleState(state);
-        if (completionListener) {
-          await completionListener(item);
+        } finally {
+          publishingClipLocks.delete(clipLockKey);
         }
       }
     }
+
+    hasScheduledHint = foundPendingSchedule;
+    lastIdleScanMs = Date.now();
   } finally {
     tickInFlight = false;
   }
@@ -279,3 +319,9 @@ export function startBackgroundScheduler(storage: StorageProvider): void {
   }, 15000);
 }
 
+export function stopBackgroundScheduler(): void {
+  if (schedulerTimer) {
+    clearInterval(schedulerTimer);
+    schedulerTimer = null;
+  }
+}

@@ -45,12 +45,15 @@ export interface InspectVideoResponse {
   mediaToken: string;
 }
 
-async function getAuthHeader(): Promise<string> {
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
+
+async function getAuthHeader(forceRefresh = false): Promise<string> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('You must be signed in to perform this action.');
   }
-  const token = await user.getIdToken();
+  const token = await user.getIdToken(forceRefresh);
   return `Bearer ${token}`;
 }
 
@@ -67,60 +70,289 @@ export interface UploadTaskHandle {
   abort: () => void;
 }
 
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function uploadSingleChunk(
+  uploadId: string,
+  chunkIndex: number,
+  chunkBlob: Blob,
+  authorization: string,
+  onChunkBytes: (loadedInChunk: number) => void,
+  registerXhr: (xhr: XMLHttpRequest | null) => void
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    registerXhr(xhr);
+    xhr.open('PUT', `/api/videos/upload/chunk/${encodeURIComponent(uploadId)}?index=${chunkIndex}`);
+    xhr.setRequestHeader('Authorization', authorization);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onChunkBytes(Math.min(chunkBlob.size, event.loaded));
+      }
+    };
+
+    xhr.onload = () => {
+      registerXhr(null);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      let serverErr = '';
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as { error?: string };
+        serverErr = parsed.error || '';
+      } catch {
+        // Non-JSON proxy error
+      }
+      const err = new Error(serverErr || `Chunk upload failed with status ${xhr.status}.`) as Error & {
+        status?: number;
+      };
+      err.status = xhr.status;
+      reject(err);
+    };
+
+    xhr.onerror = () => {
+      registerXhr(null);
+      const err = new Error('Network error while uploading video chunk.') as Error & { status?: number };
+      err.status = 0;
+      reject(err);
+    };
+
+    xhr.onabort = () => {
+      registerXhr(null);
+      reject(new DOMException('Upload cancelled by user.', 'AbortError'));
+    };
+
+    xhr.send(chunkBlob);
+  });
+}
+
 export function uploadVideoWithProgress(
   file: File,
   videoId: string,
   onProgress: (loadedBytes: number, totalBytes: number, percent: number) => void,
   options?: { autoStart?: boolean }
 ): UploadTaskHandle {
-  const xhr = new XMLHttpRequest();
+  // Small files upload in a single request
+  if (file.size <= CHUNK_UPLOAD_THRESHOLD_BYTES) {
+    const xhr = new XMLHttpRequest();
+
+    const promise = (async () => {
+      const authorization = await getAuthHeader();
+
+      return await new Promise<UploadVideoResponse>((resolve, reject) => {
+        xhr.open('POST', '/api/videos/upload');
+        xhr.setRequestHeader('Authorization', authorization);
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable) {
+            const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+            onProgress(event.loaded, event.total, percent);
+          }
+        };
+
+        xhr.onload = () => {
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}') as UploadVideoResponse & { error?: string };
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(parsed);
+            } else {
+              reject(new Error(parsed.error || `Upload failed with status ${xhr.status}.`));
+            }
+          } catch {
+            reject(new Error(`Upload failed with status ${xhr.status}.`));
+          }
+        };
+
+        xhr.onerror = () => {
+          reject(new Error('Network error while uploading video.'));
+        };
+
+        xhr.onabort = () => {
+          reject(new DOMException('Upload cancelled by user.', 'AbortError'));
+        };
+
+        const formData = new FormData();
+        formData.append('videoId', videoId);
+        formData.append('autoStart', options?.autoStart === false ? 'false' : 'true');
+        formData.append('video', file);
+        xhr.send(formData);
+      });
+    })();
+
+    return {
+      promise,
+      abort: () => xhr.abort(),
+    };
+  }
+
+  // Large files upload in 8 MB binary chunks to stay safely below reverse-proxy body limits
+  let aborted = false;
+  let activeXhr: XMLHttpRequest | null = null;
+  let activeUploadId = '';
+  const abortController = new AbortController();
+
+  const cleanupRemoteSession = async (uploadIdToDelete: string) => {
+    if (!uploadIdToDelete) return;
+    try {
+      const authHeader = await getAuthHeader();
+      await fetch(`/api/videos/upload/${encodeURIComponent(uploadIdToDelete)}`, {
+        method: 'DELETE',
+        headers: { Authorization: authHeader },
+      });
+    } catch {
+      // Server periodic cleanup also removes stale chunk sessions
+    }
+  };
 
   const promise = (async () => {
-    const authorization = await getAuthHeader();
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
+    let authorization = await getAuthHeader();
 
-    return await new Promise<UploadVideoResponse>((resolve, reject) => {
-      xhr.open('POST', '/api/videos/upload');
-      xhr.setRequestHeader('Authorization', authorization);
-
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
-          onProgress(event.loaded, event.total, percent);
-        }
-      };
-
-      xhr.onload = () => {
-        try {
-          const parsed = JSON.parse(xhr.responseText || '{}') as UploadVideoResponse & { error?: string };
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(parsed);
-          } else {
-            reject(new Error(parsed.error || `Upload failed with status ${xhr.status}.`));
-          }
-        } catch {
-          reject(new Error(`Upload failed with status ${xhr.status}.`));
-        }
-      };
-
-      xhr.onerror = () => {
-        reject(new Error('Network error while uploading video.'));
-      };
-
-      xhr.onabort = () => {
-        reject(new DOMException('Upload cancelled by user.', 'AbortError'));
-      };
-
-      const formData = new FormData();
-      formData.append('videoId', videoId);
-      formData.append('autoStart', options?.autoStart === false ? 'false' : 'true');
-      formData.append('video', file);
-      xhr.send(formData);
+    const initRes = await fetch('/api/videos/upload/init', {
+      method: 'POST',
+      signal: abortController.signal,
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        videoId,
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        fileSize: file.size,
+        chunkSize: CHUNK_SIZE_BYTES,
+        totalChunks,
+        autoStart: options?.autoStart !== false,
+      }),
     });
+
+    const initPayload = (await initRes.json().catch(() => ({}))) as {
+      uploadId?: string;
+      error?: string;
+    };
+    if (!initRes.ok || !initPayload.uploadId) {
+      throw new Error(initPayload.error || `Failed to initialize chunked upload (${initRes.status}).`);
+    }
+
+    activeUploadId = initPayload.uploadId;
+    let highestReportedBytes = 0;
+
+    try {
+      for (let index = 0; index < totalChunks; index += 1) {
+        if (aborted) {
+          throw new DOMException('Upload cancelled by user.', 'AbortError');
+        }
+
+        if (index > 0 && index % 20 === 0) {
+          authorization = await getAuthHeader(false);
+        }
+
+        const start = index * CHUNK_SIZE_BYTES;
+        const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
+        const chunkBlob = file.slice(start, end);
+
+        let chunkSucceeded = false;
+        let lastChunkErr: unknown = null;
+
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          if (aborted) {
+            throw new DOMException('Upload cancelled by user.', 'AbortError');
+          }
+
+          try {
+            await uploadSingleChunk(
+              activeUploadId,
+              index,
+              chunkBlob,
+              authorization,
+              (loadedInChunk) => {
+                const totalLoaded = Math.max(highestReportedBytes, start + loadedInChunk);
+                highestReportedBytes = totalLoaded;
+                const percent = Math.min(99, Math.round((totalLoaded / file.size) * 100));
+                onProgress(totalLoaded, file.size, percent);
+              },
+              (xhr) => {
+                activeXhr = xhr;
+              }
+            );
+            chunkSucceeded = true;
+            break;
+          } catch (chunkErr) {
+            if (chunkErr instanceof DOMException && chunkErr.name === 'AbortError') {
+              throw chunkErr;
+            }
+            lastChunkErr = chunkErr;
+            const status = (chunkErr as { status?: number })?.status ?? -1;
+            if (status === 401 && attempt < 3) {
+              authorization = await getAuthHeader(true);
+            } else if ((status === 0 || status === 429 || status >= 500) && attempt < 3) {
+              await waitMs(1000 * attempt);
+            } else {
+              throw chunkErr;
+            }
+          }
+        }
+
+        if (!chunkSucceeded) {
+          throw lastChunkErr instanceof Error ? lastChunkErr : new Error('Chunk upload failed.');
+        }
+
+        highestReportedBytes = Math.max(highestReportedBytes, end);
+        const committedPct = Math.min(99, Math.round((end / file.size) * 100));
+        onProgress(end, file.size, committedPct);
+      }
+
+      if (aborted) {
+        throw new DOMException('Upload cancelled by user.', 'AbortError');
+      }
+
+      authorization = await getAuthHeader();
+      const completeRes = await fetch(`/api/videos/upload/complete/${encodeURIComponent(activeUploadId)}`, {
+        method: 'POST',
+        signal: abortController.signal,
+        headers: {
+          Authorization: authorization,
+          'Content-Type': 'application/json',
+        },
+      });
+
+      const completePayload = (await completeRes.json().catch(() => ({}))) as UploadVideoResponse & {
+        error?: string;
+      };
+      if (!completeRes.ok || !completePayload.videoId) {
+        throw new Error(completePayload.error || `Failed to finalize upload (${completeRes.status}).`);
+      }
+
+      onProgress(file.size, file.size, 100);
+      activeUploadId = '';
+      return completePayload;
+    } catch (err) {
+      if (activeUploadId) {
+        const toClean = activeUploadId;
+        activeUploadId = '';
+        void cleanupRemoteSession(toClean);
+      }
+      throw err;
+    }
   })();
 
   return {
     promise,
-    abort: () => xhr.abort(),
+    abort: () => {
+      aborted = true;
+      abortController.abort();
+      activeXhr?.abort();
+      if (activeUploadId) {
+        const toClean = activeUploadId;
+        activeUploadId = '';
+        void cleanupRemoteSession(toClean);
+      }
+    },
   };
 }
 
@@ -695,6 +927,20 @@ export interface YouTubeLiveAnalyticsResponse {
   channel: YouTubeChannelAnalyticsSummary | null;
   videos: YouTubeVideoAnalyticsItem[];
   fetchedAt: number;
+  syncedAt?: string;
+}
+
+interface RawYouTubeAnalyticsPayload {
+  channel?: YouTubeChannelAnalyticsSummary | null;
+  channelId?: string;
+  channelTitle?: string;
+  subscriberCount?: number | null;
+  channelViewCount?: number | null;
+  channelVideoCount?: number | null;
+  videos?: YouTubeVideoAnalyticsItem[];
+  fetchedAt?: number;
+  syncedAt?: string;
+  error?: string;
 }
 
 export async function fetchYouTubeLiveAnalytics(
@@ -705,11 +951,37 @@ export async function fetchYouTubeLiveAnalytics(
   const res = await fetch(`/api/youtube/analytics${queryParam}`, {
     headers: { Authorization: authorization },
   });
-  const data = (await res.json()) as YouTubeLiveAnalyticsResponse & { error?: string };
+  const data = (await res.json()) as RawYouTubeAnalyticsPayload;
   if (!res.ok) {
     throw new Error(data.error || 'Failed to fetch live YouTube analytics.');
   }
-  return data;
+
+  const parsedSyncedMs = data.syncedAt ? Date.parse(data.syncedAt) : NaN;
+  const fetchedAt =
+    typeof data.fetchedAt === 'number' && Number.isFinite(data.fetchedAt)
+      ? data.fetchedAt
+      : Number.isFinite(parsedSyncedMs)
+        ? parsedSyncedMs
+        : Date.now();
+
+  const channel: YouTubeChannelAnalyticsSummary | null =
+    data.channel ??
+    (data.channelId || data.channelTitle
+      ? {
+          channelId: data.channelId || '',
+          channelTitle: data.channelTitle || 'YouTube Channel',
+          subscriberCount: Number(data.subscriberCount ?? 0),
+          viewCount: Number(data.channelViewCount ?? 0),
+          videoCount: Number(data.channelVideoCount ?? 0),
+        }
+      : null);
+
+  return {
+    channel,
+    videos: Array.isArray(data.videos) ? data.videos : [],
+    fetchedAt,
+    syncedAt: typeof data.syncedAt === 'string' ? data.syncedAt : new Date(fetchedAt).toISOString(),
+  };
 }
 
 export async function fetchAutomationSettings(): Promise<AutomationSettings> {

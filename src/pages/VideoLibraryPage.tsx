@@ -21,6 +21,7 @@ export function VideoLibraryPage() {
     autoPipelineJobs,
     mediaTokens,
     serverHealth,
+    automationSettings,
     ensureMediaToken,
     retryVideoInspection,
     startHighlightGeneration,
@@ -120,7 +121,7 @@ export function VideoLibraryPage() {
             Video Library
           </h2>
           <p className="text-sm text-slate-400">
-            Source recordings stored on the backend server. Generate AI-detected highlights directly from any ready video.
+            Source recordings stored on the backend server. Split consecutively every 60s or extract AI highlights from any ready video.
           </p>
         </div>
         <Link
@@ -229,11 +230,12 @@ export function VideoLibraryPage() {
                 (j.status === 'running' || j.status === 'queued')
             );
 
+            const needsGemini = automationSettings?.splitMode === 'ai_highlights';
             const canGenerate =
               (video.status === 'ready' || video.status === 'completed') &&
               !activeAutoJob &&
               busyId !== video.id &&
-              serverHealth?.geminiConfigured !== false;
+              (!needsGemini || serverHealth?.geminiConfigured !== false);
 
             return (
               <article

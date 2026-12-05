@@ -19,7 +19,6 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 
-DEFAULT_YOUTUBE_REDIRECT_URI = "http://localhost:8000/api/youtube/callback"
 YOUTUBE_SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -41,7 +40,12 @@ class OAuthExchangeError(RuntimeError):
 
 def get_youtube_redirect_uri() -> str:
     configured = os.getenv("YOUTUBE_REDIRECT_URI", "").strip()
-    return configured or DEFAULT_YOUTUBE_REDIRECT_URI
+    if configured:
+        return configured
+    app_url = os.getenv("APP_URL", "").strip().rstrip("/")
+    if app_url and app_url != "MY_APP_URL":
+        return f"{app_url}/api/youtube/callback"
+    return "http://localhost:8000/api/youtube/callback"
 
 
 def get_oauth_client_credentials() -> tuple[str, str]:
@@ -57,7 +61,7 @@ def get_oauth_client_credentials() -> tuple[str, str]:
 
 class OAuthStateManager:
     """
-    HMAC-SHA256 signed, single-use anti-CSRF state manager bound to the authenticated user UID.
+    HMAC-SHA256 signed, single-use anti-CSRF state manager persisted on disk and bound to user UID.
     """
 
     def __init__(self, ttl_seconds: int = 600) -> None:
@@ -67,21 +71,40 @@ class OAuthStateManager:
             or os.getenv("TOKEN_ENCRYPTION_KEY", "").strip()
         )
         self._secret = secret.encode("utf-8") if secret else secrets.token_bytes(32)
-        self._pending_nonces: dict[str, int] = {}
+        store_dir = Path(os.getenv("TOKEN_STORE_DIR", "./data/youtube_tokens")).resolve()
+        self._ledger_path = store_dir / ".oauth_states_py.json"
 
-    def _prune_expired(self, now: int) -> None:
-        expired = [nonce for nonce, exp in self._pending_nonces.items() if exp < now]
-        for nonce in expired:
-            self._pending_nonces.pop(nonce, None)
+    def _read_ledger(self) -> dict[str, int]:
+        if not self._ledger_path.exists():
+            return {}
+        try:
+            data = json.loads(self._ledger_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_ledger(self, ledger: dict[str, int]) -> None:
+        self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._ledger_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ledger), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self._ledger_path)
+
+    def _prune_expired(self, ledger: dict[str, int], now: int) -> dict[str, int]:
+        return {nonce: int(exp) for nonce, exp in ledger.items() if int(exp) >= now}
 
     def create_state(self, uid: str, origin: str = "") -> str:
         safe_uid = assert_safe_id(uid, "uid")
         now = int(time.time())
-        self._prune_expired(now)
+        ledger = self._prune_expired(self._read_ledger(), now)
 
         exp = now + self._ttl_seconds
         nonce = secrets.token_urlsafe(24)
-        self._pending_nonces[nonce] = exp
+        ledger[nonce] = exp
+        self._write_ledger(ledger)
 
         payload_dict = {
             "uid": safe_uid,
@@ -113,13 +136,15 @@ class OAuthStateManager:
         nonce = str(payload.get("nonce", ""))
         exp = int(payload.get("exp", 0))
         now = int(time.time())
-        self._prune_expired(now)
+        ledger = self._prune_expired(self._read_ledger(), now)
 
         if exp < now:
-            self._pending_nonces.pop(nonce, None)
+            ledger.pop(nonce, None)
+            self._write_ledger(ledger)
             raise OAuthStateError("OAuth state has expired. Please restart authorization.")
 
-        stored_exp = self._pending_nonces.pop(nonce, None)
+        stored_exp = ledger.pop(nonce, None)
+        self._write_ledger(ledger)
         if stored_exp is None:
             raise OAuthStateError("OAuth state nonce is unknown or has already been consumed.")
 

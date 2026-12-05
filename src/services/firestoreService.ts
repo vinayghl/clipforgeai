@@ -29,6 +29,16 @@ function sanitizeString(value: string, maxLength: number): string {
   return value.trim().slice(0, maxLength);
 }
 
+function getFirestoreErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    return String((err as { code?: unknown }).code || '').toLowerCase();
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/missing or insufficient permissions|permission-denied/i.test(msg)) return 'permission-denied';
+  if (/not-found|no document to update/i.test(msg)) return 'not-found';
+  return '';
+}
+
 export function assertValidId(id: string, label = 'id'): string {
   const trimmed = id.trim();
   if (!trimmed || trimmed.length > BLUEPRINT_CONSTRAINTS.ID_MAX_LENGTH || !BLUEPRINT_CONSTRAINTS.ID_PATTERN.test(trimmed)) {
@@ -57,11 +67,14 @@ export async function upsertUserProfile(user: User): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(ref, {
-        displayName,
-        ...(photoURL ? { photoURL } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      const current = existing.data();
+      if (current.displayName !== displayName || (current.photoURL || '') !== photoURL) {
+        await updateDoc(ref, {
+          displayName,
+          ...(photoURL ? { photoURL } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -365,15 +378,17 @@ export async function createClipRecord(input: {
   const startTime = Math.max(0, Number(input.startTime) || 0);
   const endTime = Math.max(startTime + 0.5, Number(input.endTime) || startTime + 1);
   const duration = Math.max(0.5, Number(input.duration) || endTime - startTime);
+  const safeTitle = sanitizeString(input.title || 'Highlight Clip', 150) || 'Highlight Clip';
+  const ref = doc(db, 'clips', clipId);
 
   try {
-    await setDoc(doc(db, 'clips', clipId), {
+    await setDoc(ref, {
       userId,
       sourceVideoId,
       startTime,
       endTime,
       duration,
-      title: sanitizeString(input.title || 'Highlight Clip', 150),
+      title: safeTitle,
       ...(input.description ? { description: sanitizeString(input.description, 1000) } : {}),
       highlightScore: Math.min(100, Math.max(0, Math.round(input.highlightScore))),
       ...(input.reason ? { reason: sanitizeString(input.reason, 500) } : {}),
@@ -385,6 +400,16 @@ export async function createClipRecord(input: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (getFirestoreErrorCode(error) === 'permission-denied') {
+      try {
+        const existing = await getDoc(ref);
+        if (existing.exists()) {
+          return;
+        }
+      } catch {
+        // Not readable or does not exist; fall through to structured Firestore error handler
+      }
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
@@ -507,30 +532,57 @@ export async function upsertClipMetadataRecord(input: {
 
   const safeTitle = sanitizeString(input.title || 'YouTube Short', 100) || 'YouTube Short';
   const safeDescription = sanitizeString(input.description || '', 2000);
+  const ref = doc(db, 'metadata', metadataId);
 
+  const updatePayload = {
+    title: safeTitle,
+    description: safeDescription,
+    hashtags: cleanHashtags,
+    keywords: cleanKeywords,
+    updatedAt: serverTimestamp(),
+  };
+
+  const createPayload = {
+    userId,
+    clipId,
+    ...updatePayload,
+    createdAt: serverTimestamp(),
+  };
+
+  let attemptedOp: OperationType = input.isUpdate ? OperationType.UPDATE : OperationType.CREATE;
   try {
     if (!input.isUpdate) {
-      await setDoc(doc(db, 'metadata', metadataId), {
-        userId,
-        clipId,
-        title: safeTitle,
-        description: safeDescription,
-        hashtags: cleanHashtags,
-        keywords: cleanKeywords,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(ref, createPayload);
+      } catch (createErr) {
+        if (getFirestoreErrorCode(createErr) === 'permission-denied') {
+          try {
+            // If metadata doc already exists in Firestore outside client snapshot cache, update allowed fields cleanly
+            await updateDoc(ref, updatePayload);
+            return;
+          } catch (updateFallbackErr) {
+            if (getFirestoreErrorCode(updateFallbackErr) !== 'not-found') {
+              attemptedOp = OperationType.UPDATE;
+              throw updateFallbackErr;
+            }
+          }
+        }
+        throw createErr;
+      }
     } else {
-      await updateDoc(doc(db, 'metadata', metadataId), {
-        title: safeTitle,
-        description: safeDescription,
-        hashtags: cleanHashtags,
-        keywords: cleanKeywords,
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(ref, updatePayload);
+      } catch (updateErr) {
+        if (getFirestoreErrorCode(updateErr) === 'not-found') {
+          attemptedOp = OperationType.CREATE;
+          await setDoc(ref, createPayload);
+          return;
+        }
+        throw updateErr;
+      }
     }
   } catch (error) {
-    handleFirestoreError(error, input.isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+    handleFirestoreError(error, attemptedOp, path);
   }
 }
 
@@ -595,8 +647,9 @@ export async function createScheduleRecord(input: {
   const clipId = assertValidId(input.clipId, 'clipId');
   const path = `schedules/${scheduleId}`;
 
+  const ref = doc(db, 'schedules', scheduleId);
   try {
-    await setDoc(doc(db, 'schedules', scheduleId), {
+    await setDoc(ref, {
       userId,
       clipId,
       ...(input.youtubeAccountId ? { youtubeAccountId: sanitizeString(input.youtubeAccountId, 128) } : {}),
@@ -609,6 +662,16 @@ export async function createScheduleRecord(input: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (getFirestoreErrorCode(error) === 'permission-denied') {
+      try {
+        const existing = await getDoc(ref);
+        if (existing.exists()) {
+          return;
+        }
+      } catch {
+        // Fall through to structured error handler
+      }
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
@@ -697,7 +760,7 @@ export function subscribeUserOwnedCollection<T extends { id: string; createdAt?:
   collectionName: string,
   uidRaw: string,
   onData: (items: T[]) => void,
-  maxItems = 100
+  maxItems = 50
 ): Unsubscribe {
   const uid = assertValidId(uidRaw, 'uid');
   const q = query(collection(db, collectionName), where('userId', '==', uid), limit(maxItems));
@@ -759,26 +822,37 @@ export async function upsertYouTubeAccountRecord(input: {
     const ref = doc(db, 'youtube_accounts', accountId);
     const existing = await getDoc(ref);
     const safeTitle = sanitizeString(input.channelTitle || 'YouTube Channel', 150) || 'YouTube Channel';
+    const cleanHandle = input.channelHandle ? sanitizeString(input.channelHandle, 100) : '';
+    const cleanThumb = input.thumbnailUrl ? sanitizeString(input.thumbnailUrl, 512) : '';
     if (!existing.exists()) {
       await setDoc(ref, {
         userId,
         channelId,
         channelTitle: safeTitle,
-        ...(input.channelHandle ? { channelHandle: sanitizeString(input.channelHandle, 100) } : {}),
-        ...(input.thumbnailUrl ? { thumbnailUrl: sanitizeString(input.thumbnailUrl, 512) } : {}),
+        ...(cleanHandle ? { channelHandle: cleanHandle } : {}),
+        ...(cleanThumb ? { thumbnailUrl: cleanThumb } : {}),
         status: input.status,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(ref, {
-        channelId,
-        channelTitle: safeTitle,
-        ...(input.channelHandle ? { channelHandle: sanitizeString(input.channelHandle, 100) } : {}),
-        ...(input.thumbnailUrl ? { thumbnailUrl: sanitizeString(input.thumbnailUrl, 512) } : {}),
-        status: input.status,
-        updatedAt: serverTimestamp(),
-      });
+      const current = existing.data();
+      const unchanged =
+        current.channelId === channelId &&
+        current.channelTitle === safeTitle &&
+        (current.channelHandle || '') === cleanHandle &&
+        (current.thumbnailUrl || '') === cleanThumb &&
+        current.status === input.status;
+      if (!unchanged) {
+        await updateDoc(ref, {
+          channelId,
+          channelTitle: safeTitle,
+          ...(cleanHandle ? { channelHandle: cleanHandle } : {}),
+          ...(cleanThumb ? { thumbnailUrl: cleanThumb } : {}),
+          status: input.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

@@ -51,6 +51,7 @@ export function ClipEditorPage() {
     publishingLogs,
     youtubeAccounts,
     settings,
+    autoPipelineJobs,
     mediaTokens,
     mediaVersions,
     ensureClipMediaToken,
@@ -135,6 +136,14 @@ export function ClipEditorPage() {
       prev.trim() ? prev : activeClip.description || activeClip.title || ''
     );
     setSubtitleStyle(settings?.defaultSubtitleStyle || 'clean');
+
+    const isWidescreen = Boolean(
+      parentVideo?.width && parentVideo?.height && parentVideo.width / parentVideo.height >= 1.35
+    );
+    setFramingMode(isWidescreen ? 'blur_backdrop' : 'crop_center');
+
+    const matchingAutoJob = autoPipelineJobs.find((j) => j.sourceVideoId === activeClip.sourceVideoId);
+    setBurnSubtitles(matchingAutoJob?.hasExistingCaptions ? false : true);
 
     const defaultIso = getNextPreferredIso(settings?.preferredSlots || ['09:00', '14:00', '19:30']);
     const d = new Date(defaultIso);
@@ -648,7 +657,7 @@ export function ClipEditorPage() {
                         : 'bg-[#0B0D10] border-white/[0.08] text-slate-300 hover:text-white'
                     }`}
                   >
-                    Blur Backdrop
+                    Blur Backdrop (No Zoom)
                   </button>
                 </div>
               </div>

@@ -12,6 +12,7 @@ export function VideoUploadPage() {
     activeUploads,
     automationSettings,
     autoPipelineJobs,
+    youtubeAccounts,
     startVideoUpload,
     cancelVideoUpload,
     dismissUploadItem,
@@ -27,6 +28,14 @@ export function VideoUploadPage() {
   const maxUploadMb = serverHealth?.maxUploadSizeMb ?? 2048;
   const maxUploadBytes = maxUploadMb * 1024 * 1024;
   const effectiveAutoProcess = autoStartEnabled && (automationSettings?.autoProcessOnUpload ?? true);
+  const autoPublishOn = automationSettings?.autoPublishEnabled !== false;
+  const splitMode = automationSettings?.splitMode === 'ai_highlights' ? 'ai_highlights' : 'sequential';
+  const seqSeconds = automationSettings?.sequentialClipSeconds ?? 60;
+  const splitUntilEnd = automationSettings?.splitUntilEnd !== false;
+  const unlimitedDaily = automationSettings?.unlimitedDailyPublish !== false;
+  const maxClipsPerVideo = automationSettings?.maxClipsPerVideo ?? 60;
+  const dailyLimit = automationSettings?.dailyLimit ?? 100;
+  const hasConnectedYouTube = youtubeAccounts.some((a) => a.status === 'connected');
 
   const validateAndSelect = (file: File | undefined) => {
     setValidationError(null);
@@ -93,7 +102,9 @@ export function VideoUploadPage() {
             Upload Source Video
           </h2>
           <p className="text-sm text-slate-400">
-            Upload once — ClipForge AI automatically transcribes speech, selects highlights, reframes to 9:16 1080×1920, burns highlighted subtitles, generates metadata, and publishes each Short to YouTube on the server even if you close this window.
+            {splitMode === 'sequential'
+              ? `Upload once — ClipForge AI automatically splits your full video sequentially every ${seqSeconds}s (0–${seqSeconds}, ${seqSeconds}–${seqSeconds * 2}...), edits each clip into 9:16 1080×1920 with subtitles, generates metadata, and publishes them back-to-back to YouTube.`
+              : 'Upload once — ClipForge AI automatically transcribes speech, selects highlights, reframes to 9:16 1080×1920, burns highlighted subtitles, generates metadata, and publishes each Short to YouTube on the server even if you close this window.'}
           </p>
         </div>
         <Link
@@ -105,28 +116,56 @@ export function VideoUploadPage() {
       </div>
 
       {/* Mode Summary Bar */}
-      <div className="bg-[#12151B] border border-white/[0.08] rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="space-y-0.5 text-xs">
-          <p className="font-medium text-white">
-            {effectiveAutoProcess
-              ? 'Full Auto-Pipeline Enabled (Upload → AI Clips → Subtitles → YouTube Publishing)'
-              : 'Manual Inspect-Only Mode'}
-          </p>
-          <p className="text-slate-400">
-            Max {automationSettings?.maxClipsPerVideo ?? 5} clips ·{' '}
-            {automationSettings?.minClipDuration ?? 30}–{automationSettings?.maxClipDuration ?? 60}s ·{' '}
-            Auto-publish: {automationSettings?.autoPublishEnabled !== false ? `ON (${automationSettings?.defaultVisibility ?? 'public'})` : 'OFF'}
-          </p>
+      <div className="bg-[#12151B] border border-white/[0.08] rounded-lg p-4 space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5 text-xs">
+            <p className="font-medium text-white">
+              {effectiveAutoProcess
+                ? splitMode === 'sequential'
+                  ? `Full Auto-Pipeline Enabled (Sequential ${seqSeconds}s Split → Edit → Back-to-Back YouTube)`
+                  : 'Full Auto-Pipeline Enabled (Upload → AI Highlights → Subtitles → YouTube Publishing)'
+                : 'Manual Inspect-Only Mode'}
+            </p>
+            <p className="text-slate-400">
+              {splitMode === 'sequential'
+                ? splitUntilEnd
+                  ? `0–${seqSeconds}s intervals until end`
+                  : `Up to ${maxClipsPerVideo} clips (${seqSeconds}s each)`
+                : `Max ${maxClipsPerVideo} highlights · ${automationSettings?.minClipDuration ?? 30}–${automationSettings?.maxClipDuration ?? 60}s`}{' '}
+              · Auto-publish: {autoPublishOn ? `ON (${automationSettings?.defaultVisibility ?? 'public'})` : 'OFF'} ·{' '}
+              {unlimitedDaily ? 'Back-to-back: Unlimited' : `Daily limit: ${dailyLimit}/day`}
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={autoStartEnabled}
+              onChange={(e) => setAutoStartEnabled(e.target.checked)}
+              className="rounded border-white/20 bg-[#0B0D10] text-blue-600 focus:ring-blue-500"
+            />
+            <span>Auto-run full Shorts pipeline after upload</span>
+          </label>
         </div>
-        <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
-          <input
-            type="checkbox"
-            checked={autoStartEnabled}
-            onChange={(e) => setAutoStartEnabled(e.target.checked)}
-            className="rounded border-white/20 bg-[#0B0D10] text-blue-600 focus:ring-blue-500"
-          />
-          <span>Auto-run full Shorts pipeline after upload</span>
-        </label>
+
+        {effectiveAutoProcess && autoPublishOn && !hasConnectedYouTube && (
+          <p className="text-xs text-amber-300">
+            No YouTube channel connected yet — clips will auto-render, and you can connect your channel in{' '}
+            <Link to="/youtube" className="underline text-amber-200 hover:text-white">
+              YouTube Manager
+            </Link>{' '}
+            for automatic publishing.
+          </p>
+        )}
+
+        {effectiveAutoProcess && autoPublishOn && !unlimitedDaily && dailyLimit < maxClipsPerVideo && (
+          <p className="text-xs text-amber-300">
+            Your Daily Limit ({dailyLimit}/day) is lower than Max Clips / Video ({maxClipsPerVideo}), so extra clips will be queued for tomorrow. Turn on Back-to-Back Unlimited in{' '}
+            <Link to="/settings" className="underline text-amber-200 hover:text-white">
+              Settings
+            </Link>{' '}
+            to publish all clips immediately.
+          </p>
+        )}
       </div>
 
       {/* Drag and Drop Area */}

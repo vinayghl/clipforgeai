@@ -198,6 +198,11 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
   const clipsRef = useRef<ClipRecord[]>([]);
   const schedulesRef = useRef<ScheduleRecord[]>([]);
   const settingsRef = useRef<UserSettings | null>(null);
+  const clipMetadataRef = useRef<ClipMetadataRecord[]>([]);
+  const clipsReadyRef = useRef(false);
+  const metadataReadyRef = useRef(false);
+  const schedulesReadyRef = useRef(false);
+  const autoPipelineJobsRef = useRef<AutoPipelineJob[]>([]);
   const syncedTerminalSchedulesRef = useRef<Set<string>>(new Set());
   const syncedAutoInspectRef = useRef<Set<string>>(new Set());
   const syncedAutoClipRef = useRef<Set<string>>(new Set());
@@ -206,12 +211,20 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
   const reconcilingAutoRef = useRef(false);
 
   useEffect(() => {
+    autoPipelineJobsRef.current = autoPipelineJobs;
+  }, [autoPipelineJobs]);
+
+  useEffect(() => {
     sourceVideosRef.current = sourceVideos;
   }, [sourceVideos]);
 
   useEffect(() => {
     clipsRef.current = clips;
   }, [clips]);
+
+  useEffect(() => {
+    clipMetadataRef.current = clipMetadata;
+  }, [clipMetadata]);
 
   useEffect(() => {
     schedulesRef.current = schedules;
@@ -263,23 +276,54 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
       }
     };
 
+    clipsReadyRef.current = false;
+    metadataReadyRef.current = false;
+    schedulesReadyRef.current = false;
+
     const unsubs = [
       subscribeUserOwnedCollection<SourceVideo>('source_videos', user.uid, (rows) => {
         setSourceVideos(rows);
         markReady();
       }),
       subscribeUserOwnedCollection<ProcessingJob>('processing_jobs', user.uid, setProcessingJobs),
-      subscribeUserOwnedCollection<ClipRecord>('clips', user.uid, setClips),
-      subscribeUserOwnedCollection<ClipAssetRecord>('clip_assets', user.uid, setClipAssets),
-      subscribeUserOwnedCollection<ClipMetadataRecord>('metadata', user.uid, setClipMetadata),
-      subscribeUserOwnedCollection<ScheduleRecord>('schedules', user.uid, setSchedules),
+      subscribeUserOwnedCollection<ClipRecord>(
+        'clips',
+        user.uid,
+        (rows) => {
+          clipsReadyRef.current = true;
+          setClips(rows);
+        },
+        250
+      ),
+      subscribeUserOwnedCollection<ClipAssetRecord>('clip_assets', user.uid, setClipAssets, 250),
+      subscribeUserOwnedCollection<ClipMetadataRecord>(
+        'metadata',
+        user.uid,
+        (rows) => {
+          metadataReadyRef.current = true;
+          setClipMetadata(rows);
+        },
+        250
+      ),
+      subscribeUserOwnedCollection<ScheduleRecord>(
+        'schedules',
+        user.uid,
+        (rows) => {
+          schedulesReadyRef.current = true;
+          setSchedules(rows);
+        },
+        250
+      ),
       subscribeUserOwnedCollection<YouTubeAccountRecord>('youtube_accounts', user.uid, setYoutubeAccounts),
-      subscribeUserOwnedCollection<PublishingLogRecord>('publishing_logs', user.uid, setPublishingLogs, 50),
+      subscribeUserOwnedCollection<PublishingLogRecord>('publishing_logs', user.uid, setPublishingLogs, 100),
       subscribeUserOwnedCollection<MusicTrackRecord>('music_library', user.uid, setMusicTracks),
       subscribeUserSettings(user.uid, setSettings),
     ];
 
     return () => {
+      clipsReadyRef.current = false;
+      metadataReadyRef.current = false;
+      schedulesReadyRef.current = false;
       unsubs.forEach((u) => u());
     };
   }, [authReady, user]);
@@ -356,8 +400,13 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
       if (reconcilingAutoRef.current) return;
       reconcilingAutoRef.current = true;
       try {
+        if (!clipsReadyRef.current || !metadataReadyRef.current || !schedulesReadyRef.current) {
+          return;
+        }
+
         const videoMap = new Map(sourceVideosRef.current.map((v) => [v.id, v]));
         const clipMap = new Map(clipsRef.current.map((c) => [c.id, c]));
+        const metadataByClipId = new Set(clipMetadataRef.current.map((m) => m.clipId));
         const scheduleClipIds = new Set(schedulesRef.current.map((s) => s.clipId));
 
         const tokenUpdates: Record<string, string> = {};
@@ -406,7 +455,7 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
           for (const c of job.clips) {
             if (c.filePath && !clipMap.has(c.clipId) && !syncedAutoClipRef.current.has(c.clipId)) {
               syncedAutoClipRef.current.add(c.clipId);
-              await createClipRecord({
+              const clipSaved = await createClipRecord({
                 clipId: c.clipId,
                 userId: uid,
                 sourceVideoId: job.sourceVideoId,
@@ -419,18 +468,22 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
                 reason: c.reason,
                 filePath: c.filePath,
                 thumbnailPath: c.thumbnailPath,
-              }).catch(() => undefined);
+              })
+                .then(() => true)
+                .catch(() => false);
 
-              await upsertClipMetadataRecord({
-                metadataId: `meta_${c.clipId}`,
-                userId: uid,
-                clipId: c.clipId,
-                title: c.title,
-                description: c.description,
-                hashtags: c.hashtags?.length ? c.hashtags : ['#Shorts'],
-                keywords: c.keywords || [],
-                isUpdate: false,
-              }).catch(() => undefined);
+              if (clipSaved) {
+                await upsertClipMetadataRecord({
+                  metadataId: `meta_${c.clipId}`,
+                  userId: uid,
+                  clipId: c.clipId,
+                  title: c.title,
+                  description: c.description,
+                  hashtags: c.hashtags?.length ? c.hashtags : ['#Shorts'],
+                  keywords: c.keywords || [],
+                  isUpdate: metadataByClipId.has(c.clipId),
+                }).catch(() => undefined);
+              }
             }
 
             const pubKey = `${c.clipId}:${c.status}:${c.youtubeVideoId || ''}`;
@@ -516,6 +569,7 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
     void syncSchedulesWithServer();
 
     const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
       const hasActiveQueue = schedulesRef.current.some(
         (s) => s.status === 'scheduled' || s.status === 'publishing'
       );
@@ -525,12 +579,30 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
     }, 15000);
 
     const autoTimer = window.setInterval(() => {
-      void refreshAutoPipelineJobs();
-    }, 3000);
+      if (document.visibilityState !== 'visible') return;
+      const hasActiveAutoJob = autoPipelineJobsRef.current.some(
+        (j) => j.status === 'queued' || j.status === 'running'
+      );
+      if (hasActiveAutoJob) {
+        void refreshAutoPipelineJobs();
+      }
+    }, 4000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAutoPipelineJobs();
+        if (schedulesRef.current.some((s) => s.status === 'scheduled' || s.status === 'publishing')) {
+          void syncSchedulesWithServer();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       window.clearInterval(timer);
       window.clearInterval(autoTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [authReady, user, refreshAutoPipelineJobs, syncSchedulesWithServer]);
 
@@ -805,7 +877,7 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
       let initialJob;
       try {
         initialJob = await processVideoHighlights(video.id, {
-          maxClips: 5,
+          maxClips: automationSettings?.maxClipsPerVideo ?? 60,
           regenerate,
           subtitleStyle: preferredStyle,
         });
@@ -1050,16 +1122,48 @@ export function StudioDataProvider({ children }: { children: React.ReactNode }) 
       if (!user) throw new Error('Sign in required.');
       const metadataId = `meta_${clipId}`;
       const existing = clipMetadata.find((m) => m.id === metadataId || m.clipId === clipId);
-      await upsertClipMetadataRecord({
-        metadataId: existing?.id || metadataId,
-        userId: user.uid,
-        clipId,
-        title: payload.title,
-        description: payload.description,
-        hashtags: payload.hashtags,
-        keywords: payload.keywords,
-        isUpdate: Boolean(existing),
-      });
+      try {
+        await upsertClipMetadataRecord({
+          metadataId: existing?.id || metadataId,
+          userId: user.uid,
+          clipId,
+          title: payload.title,
+          description: payload.description,
+          hashtags: payload.hashtags,
+          keywords: payload.keywords,
+          isUpdate: Boolean(existing),
+        });
+      } catch (err) {
+        const localClip = clipsRef.current.find((c) => c.id === clipId);
+        if (localClip) {
+          await createClipRecord({
+            clipId: localClip.id,
+            userId: user.uid,
+            sourceVideoId: localClip.sourceVideoId,
+            startTime: localClip.startTime,
+            endTime: localClip.endTime,
+            duration: localClip.duration,
+            title: localClip.title,
+            description: localClip.description,
+            highlightScore: localClip.highlightScore,
+            reason: localClip.reason,
+            filePath: localClip.filePath,
+            thumbnailPath: localClip.thumbnailPath,
+          });
+          await upsertClipMetadataRecord({
+            metadataId: existing?.id || metadataId,
+            userId: user.uid,
+            clipId,
+            title: payload.title,
+            description: payload.description,
+            hashtags: payload.hashtags,
+            keywords: payload.keywords,
+            isUpdate: Boolean(existing),
+          });
+          return;
+        }
+        throw err;
+      }
     },
     [clipMetadata, user]
   );

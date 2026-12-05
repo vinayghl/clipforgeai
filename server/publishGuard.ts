@@ -3,14 +3,22 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isValidId } from './auth.ts';
 import type { SubtitlePreset } from './media.ts';
+import { DATA_PATHS, resolveStorageSubdir } from './paths.ts';
+import type { StorageProvider } from './storage.ts';
 import type { YouTubePrivacyStatus } from './youtubeApi.ts';
 
 export type PublishFrequencyMode = 'immediate' | 'spaced' | 'daily_slots';
+export type SplitMode = 'sequential' | 'ai_highlights';
 
 export interface ServerAutomationSettings {
   uid: string;
   autoProcessOnUpload: boolean;
   autoPublishEnabled: boolean;
+  splitMode: SplitMode;
+  sequentialClipSeconds: number;
+  splitUntilEnd: boolean;
+  unlimitedDailyPublish: boolean;
+  autoSubtitlesEnabled: boolean;
   maxClipsPerVideo: number;
   minQualityScore: number;
   minClipDuration: number;
@@ -41,9 +49,6 @@ interface PublishHistoryState {
   records: PublishedClipRecord[];
 }
 
-const SETTINGS_DIR = path.resolve(process.cwd(), './data/automation_settings');
-const HISTORY_DIR = path.resolve(process.cwd(), './data/publish_history');
-
 function confineUserJsonFile(dir: string, uid: string): string {
   if (!isValidId(uid)) {
     throw new Error('Invalid uid.');
@@ -60,12 +65,17 @@ export function defaultAutomationSettings(uid: string): ServerAutomationSettings
     uid,
     autoProcessOnUpload: true,
     autoPublishEnabled: true,
-    maxClipsPerVideo: 5,
+    splitMode: 'sequential',
+    sequentialClipSeconds: 60,
+    splitUntilEnd: true,
+    unlimitedDailyPublish: true,
+    autoSubtitlesEnabled: true,
+    maxClipsPerVideo: 60,
     minQualityScore: 65,
     minClipDuration: 30,
     maxClipDuration: 60,
     publishFrequency: 'immediate',
-    dailyLimit: 5,
+    dailyLimit: 100,
     uploadSpacingMinutes: 0,
     defaultVisibility: 'public',
     autoMetadataEnabled: true,
@@ -79,7 +89,7 @@ export function defaultAutomationSettings(uid: string): ServerAutomationSettings
 }
 
 export async function getAutomationSettings(uid: string): Promise<ServerAutomationSettings> {
-  const filePath = confineUserJsonFile(SETTINGS_DIR, uid);
+  const filePath = confineUserJsonFile(DATA_PATHS.settingsDir, uid);
   if (!fs.existsSync(filePath)) {
     return defaultAutomationSettings(uid);
   }
@@ -131,6 +141,18 @@ export async function saveAutomationSettings(
         ? 'clean'
         : current.defaultSubtitleStyle;
 
+  const splitMode: SplitMode =
+    patch.splitMode === 'ai_highlights'
+      ? 'ai_highlights'
+      : patch.splitMode === 'sequential'
+        ? 'sequential'
+        : current.splitMode;
+
+  const sequentialClipSeconds = Math.min(
+    60,
+    Math.max(15, Math.round(Number(patch.sequentialClipSeconds ?? current.sequentialClipSeconds)))
+  );
+
   const next: ServerAutomationSettings = {
     ...current,
     autoProcessOnUpload:
@@ -141,8 +163,20 @@ export async function saveAutomationSettings(
       typeof patch.autoPublishEnabled === 'boolean'
         ? patch.autoPublishEnabled
         : current.autoPublishEnabled,
+    splitMode,
+    sequentialClipSeconds,
+    splitUntilEnd:
+      typeof patch.splitUntilEnd === 'boolean' ? patch.splitUntilEnd : current.splitUntilEnd,
+    unlimitedDailyPublish:
+      typeof patch.unlimitedDailyPublish === 'boolean'
+        ? patch.unlimitedDailyPublish
+        : current.unlimitedDailyPublish,
+    autoSubtitlesEnabled:
+      typeof patch.autoSubtitlesEnabled === 'boolean'
+        ? patch.autoSubtitlesEnabled
+        : current.autoSubtitlesEnabled,
     maxClipsPerVideo: Math.min(
-      12,
+      240,
       Math.max(1, Math.round(Number(patch.maxClipsPerVideo ?? current.maxClipsPerVideo)))
     ),
     minQualityScore: Math.min(
@@ -152,7 +186,7 @@ export async function saveAutomationSettings(
     minClipDuration: minDur,
     maxClipDuration: maxDur,
     publishFrequency: freq,
-    dailyLimit: Math.min(25, Math.max(1, Math.round(Number(patch.dailyLimit ?? current.dailyLimit)))),
+    dailyLimit: Math.min(250, Math.max(1, Math.round(Number(patch.dailyLimit ?? current.dailyLimit)))),
     uploadSpacingMinutes: Math.min(
       1440,
       Math.max(0, Math.round(Number(patch.uploadSpacingMinutes ?? current.uploadSpacingMinutes)))
@@ -181,14 +215,14 @@ export async function saveAutomationSettings(
     updatedAt: new Date().toISOString(),
   };
 
-  await fsp.mkdir(SETTINGS_DIR, { recursive: true });
-  const filePath = confineUserJsonFile(SETTINGS_DIR, uid);
+  await fsp.mkdir(DATA_PATHS.settingsDir, { recursive: true });
+  const filePath = confineUserJsonFile(DATA_PATHS.settingsDir, uid);
   await fsp.writeFile(filePath, JSON.stringify(next, null, 2), 'utf8');
   return next;
 }
 
 async function readPublishHistory(uid: string): Promise<PublishHistoryState> {
-  const filePath = confineUserJsonFile(HISTORY_DIR, uid);
+  const filePath = confineUserJsonFile(DATA_PATHS.historyDir, uid);
   if (!fs.existsSync(filePath)) {
     return { uid, records: [] };
   }
@@ -202,8 +236,8 @@ async function readPublishHistory(uid: string): Promise<PublishHistoryState> {
 }
 
 async function writePublishHistory(state: PublishHistoryState): Promise<void> {
-  await fsp.mkdir(HISTORY_DIR, { recursive: true });
-  const filePath = confineUserJsonFile(HISTORY_DIR, state.uid);
+  await fsp.mkdir(DATA_PATHS.historyDir, { recursive: true });
+  const filePath = confineUserJsonFile(DATA_PATHS.historyDir, state.uid);
   await fsp.writeFile(filePath, JSON.stringify(state, null, 2), 'utf8');
 }
 
@@ -250,18 +284,20 @@ export async function evaluatePublishEligibility(
   const history = await readPublishHistory(uid);
   const nowMs = Date.now();
 
-  const dayStart = new Date(nowMs);
-  dayStart.setUTCHours(0, 0, 0, 0);
-  const dayStartMs = dayStart.getTime();
-  const publishedToday = history.records.filter((r) => r.publishedAtMs >= dayStartMs).length;
+  if (!settings.unlimitedDailyPublish) {
+    const dayStart = new Date(nowMs);
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    const publishedToday = history.records.filter((r) => r.publishedAtMs >= dayStartMs).length;
 
-  if (publishedToday >= settings.dailyLimit) {
-    const tomorrow = new Date(dayStartMs + 24 * 60 * 60 * 1000 + 5 * 60 * 1000);
-    return {
-      eligibleNow: false,
-      reason: `Daily limit of ${settings.dailyLimit} Shorts reached; queued for next day.`,
-      nextEligibleIso: tomorrow.toISOString(),
-    };
+    if (publishedToday >= settings.dailyLimit) {
+      const tomorrow = new Date(dayStartMs + 24 * 60 * 60 * 1000 + 5 * 60 * 1000);
+      return {
+        eligibleNow: false,
+        reason: `Daily limit of ${settings.dailyLimit} Shorts reached; queued for next day.`,
+        nextEligibleIso: tomorrow.toISOString(),
+      };
+    }
   }
 
   if (settings.publishFrequency === 'daily_slots') {
@@ -314,7 +350,6 @@ function computeNextPreferredSlotMs(slots: string[], timeZone: string, afterMs: 
     return afterMs + 60 * 60 * 1000;
   }
 
-  // Approximate local offset using Intl.DateTimeFormat
   const getParts = (ms: number) => {
     try {
       const fmt = new Intl.DateTimeFormat('en-CA', {
@@ -337,7 +372,6 @@ function computeNextPreferredSlotMs(slots: string[], timeZone: string, afterMs: 
     }
   };
 
-  // Scan forward in 15-minute increments up to 48 hours to find first slot >= afterMs
   for (let offsetMin = 1; offsetMin <= 48 * 60; offsetMin += 1) {
     const candidateMs = afterMs + offsetMin * 60_000;
     const p = getParts(candidateMs);
@@ -350,10 +384,17 @@ function computeNextPreferredSlotMs(slots: string[], timeZone: string, afterMs: 
 
 export async function findFirstAvailableMusicTrack(
   uid: string,
-  preferredTrackId?: string
+  preferredTrackId?: string,
+  storage?: StorageProvider
 ): Promise<string | null> {
   if (!isValidId(uid)) return null;
-  const musicRoot = path.resolve(process.cwd(), process.env.MUSIC_DIR || './music');
+
+  if (storage && preferredTrackId && isValidId(preferredTrackId)) {
+    const fromStorage = await storage.findUserMusicFile(uid, preferredTrackId).catch(() => null);
+    if (fromStorage) return fromStorage;
+  }
+
+  const musicRoot = resolveStorageSubdir(process.env.MUSIC_DIR, './music');
   const userMusicDir = path.resolve(musicRoot, uid);
   if (!userMusicDir.startsWith(musicRoot + path.sep) || !fs.existsSync(userMusicDir)) {
     return null;

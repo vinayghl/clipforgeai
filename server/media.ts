@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { ffmpegSemaphore, getFfmpegThreads } from './resourceLimiter.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -11,6 +12,7 @@ export interface VideoProbeMetadata {
   fps: number;
   codec: string;
   hasAudio: boolean;
+  hasEmbeddedSubtitles?: boolean;
 }
 
 export type SubtitlePreset = 'clean' | 'creator' | 'minimal';
@@ -71,6 +73,7 @@ export async function probeVideoFile(filePath: string): Promise<VideoProbeMetada
   const data = JSON.parse(stdout) as FFprobeOutput;
   const videoStream = data.streams?.find((s) => s.codec_type === 'video');
   const audioStream = data.streams?.find((s) => s.codec_type === 'audio');
+  const subtitleStream = data.streams?.find((s) => s.codec_type === 'subtitle');
 
   if (!videoStream) {
     throw new Error('No valid video stream detected in uploaded file.');
@@ -86,6 +89,7 @@ export async function probeVideoFile(filePath: string): Promise<VideoProbeMetada
     fps: parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate),
     codec: videoStream.codec_name || 'unknown',
     hasAudio: Boolean(audioStream),
+    hasEmbeddedSubtitles: Boolean(subtitleStream),
   };
 }
 
@@ -122,24 +126,74 @@ export async function extractFrameAtTimestamp(
   timestampSeconds: number
 ): Promise<void> {
   const seekSec = Math.max(0, Number(timestampSeconds) || 0);
-  await execFileAsync(
-    'ffmpeg',
-    [
-      '-y',
-      '-ss',
-      String(seekSec),
-      '-i',
-      videoPath,
-      '-vframes',
-      '1',
-      '-vf',
-      'scale=720:-2',
-      '-q:v',
-      '2',
-      outputJpgPath,
-    ],
-    { timeout: 30000 }
+  const threads = String(getFfmpegThreads());
+  await ffmpegSemaphore.run(() =>
+    execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-threads',
+        threads,
+        '-ss',
+        String(seekSec),
+        '-i',
+        videoPath,
+        '-vframes',
+        '1',
+        '-vf',
+        'scale=720:-2',
+        '-q:v',
+        '2',
+        outputJpgPath,
+      ],
+      { timeout: 30000 }
+    )
   );
+}
+
+export async function extractSampleFramesForCaptionCheck(
+  videoPath: string,
+  outputDir: string,
+  durationSeconds: number
+): Promise<string[]> {
+  const safeDur = Math.max(2, Number(durationSeconds) || 0);
+  const ratios = safeDur >= 12 ? [0.22, 0.5, 0.78] : [0.3, 0.7];
+  const threads = String(getFfmpegThreads());
+  const extracted: string[] = [];
+
+  for (let i = 0; i < ratios.length; i += 1) {
+    const seekSec = Math.max(0.2, Math.min(safeDur - 0.5, Math.round(safeDur * ratios[i] * 10) / 10));
+    const outPath = `${outputDir}/caption_check_${i}.jpg`;
+    try {
+      await ffmpegSemaphore.run(() =>
+        execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-threads',
+            threads,
+            '-ss',
+            String(seekSec),
+            '-i',
+            videoPath,
+            '-vframes',
+            '1',
+            '-vf',
+            'scale=540:-2',
+            '-q:v',
+            '5',
+            outPath,
+          ],
+          { timeout: 25000 }
+        )
+      );
+      extracted.push(outPath);
+    } catch {
+      // Skip individual frame extraction errors cleanly
+    }
+  }
+
+  return extracted;
 }
 
 export interface AudioChunkInfo {
@@ -156,34 +210,39 @@ export async function extractAudioChunksForTranscription(
 ): Promise<AudioChunkInfo[]> {
   const effectiveDuration = Math.max(1, totalDuration);
   const chunks: AudioChunkInfo[] = [];
+  const threads = String(getFfmpegThreads());
   let offset = 0;
   let index = 0;
 
   while (offset < effectiveDuration) {
     const len = Math.min(chunkDurationSeconds, effectiveDuration - offset);
     const chunkPath = `${outputDir}/chunk_${String(index).padStart(3, '0')}.mp3`;
-    await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-ss',
-        String(offset),
-        '-t',
-        String(len),
-        '-i',
-        videoPath,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-b:a',
-        '48k',
-        '-f',
-        'mp3',
-        chunkPath,
-      ],
-      { timeout: 120000 }
+    await ffmpegSemaphore.run(() =>
+      execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-threads',
+          threads,
+          '-ss',
+          String(offset),
+          '-t',
+          String(len),
+          '-i',
+          videoPath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-b:a',
+          '48k',
+          '-f',
+          'mp3',
+          chunkPath,
+        ],
+        { timeout: 120000 }
+      )
     );
     chunks.push({
       filePath: chunkPath,
@@ -198,6 +257,51 @@ export async function extractAudioChunksForTranscription(
   return chunks;
 }
 
+export async function extractAudioSegmentForClip(
+  videoPath: string,
+  outputMp3Path: string,
+  startTime: number,
+  durationSeconds: number
+): Promise<AudioChunkInfo> {
+  const safeStart = Math.max(0, Number(startTime) || 0);
+  const safeDur = Math.max(1, Number(durationSeconds) || 1);
+  const threads = String(getFfmpegThreads());
+
+  await ffmpegSemaphore.run(() =>
+    execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-threads',
+        threads,
+        '-ss',
+        String(safeStart),
+        '-t',
+        String(safeDur),
+        '-i',
+        videoPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '48k',
+        '-f',
+        'mp3',
+        outputMp3Path,
+      ],
+      { timeout: 60000 }
+    )
+  );
+
+  return {
+    filePath: outputMp3Path,
+    offsetSeconds: safeStart,
+    durationSeconds: safeDur,
+  };
+}
+
 export interface MediaBoundaryMarkers {
   silenceEnds: number[];
   sceneChanges: number[];
@@ -205,28 +309,33 @@ export interface MediaBoundaryMarkers {
 
 export async function detectMediaBoundaryMarkers(
   videoPath: string,
-  maxAnalysisSeconds = 1800
+  maxAnalysisSeconds = 3600
 ): Promise<MediaBoundaryMarkers> {
   const silenceEnds: number[] = [];
   const sceneChanges: number[] = [];
+  const threads = String(getFfmpegThreads());
 
   try {
-    const { stderr } = await execFileAsync(
-      'ffmpeg',
-      [
-        '-t',
-        String(maxAnalysisSeconds),
-        '-i',
-        videoPath,
-        '-af',
-        'silencedetect=noise=-32dB:d=0.6',
-        '-vf',
-        "select='gt(scene,0.35)',showinfo",
-        '-f',
-        'null',
-        '-',
-      ],
-      { timeout: 60000, maxBuffer: 8 * 1024 * 1024 }
+    const { stderr } = await ffmpegSemaphore.run(() =>
+      execFileAsync(
+        'ffmpeg',
+        [
+          '-threads',
+          threads,
+          '-t',
+          String(maxAnalysisSeconds),
+          '-i',
+          videoPath,
+          '-af',
+          'silencedetect=noise=-32dB:d=0.6',
+          '-vf',
+          "fps=2,scale=320:-2,select='gt(scene,0.35)',showinfo",
+          '-f',
+          'null',
+          '-',
+        ],
+        { timeout: 150000, maxBuffer: 8 * 1024 * 1024 }
+      )
     );
 
     const silenceRegex = /silence_end:\s*([0-9.]+)/g;
@@ -310,7 +419,6 @@ export async function generateAssSubtitleFile(
   cues: SubtitleCue[],
   preset: SubtitlePreset
 ): Promise<void> {
-  // PrimaryColour = active highlighted fill, SecondaryColour = upcoming base word colour
   const styleLine =
     preset === 'creator'
       ? 'Style: Default,DejaVu Sans,68,&H0000E5FF,&H00FFFFFF,&H00080A0D,&H80000000,1,0,0,0,100,100,0,0,1,4,2,2,70,70,320,1'
@@ -358,7 +466,12 @@ export async function generateAssSubtitleFile(
 
 export interface SmartFramingPlan {
   framingMode: VerticalFramingMode;
-  cropXNormalized: number; // 0.0 left .. 0.5 center .. 1.0 right
+  cropXNormalized: number;
+}
+
+export function isLandscapeWidescreen(width: number, height: number): boolean {
+  if (!width || !height || width <= 0 || height <= 0) return false;
+  return width / height >= 1.35;
 }
 
 export async function analyzeVideoFraming(
@@ -372,31 +485,37 @@ export async function analyzeVideoFraming(
     return { framingMode: 'crop_center', cropXNormalized: 0.5 };
   }
 
-  const aspect = width / height;
-  // Ultrawide / slide-heavy landscape videos (> 1.85:1) preserve full subjects with blurred backdrop
-  if (aspect >= 1.88) {
+  // Keep 16:9 and other widescreen landscape sources un-zoomed inside a blurred 9:16 canvas
+  if (isLandscapeWidescreen(width, height)) {
     return { framingMode: 'blur_backdrop', cropXNormalized: 0.5 };
   }
 
-  // Run lightweight FFmpeg cropdetect on a sample window to locate active non-letterboxed region
+  // Lightweight 6-frame cropdetect scan inside semaphore to locate active non-letterboxed region
+  const threads = String(getFfmpegThreads());
   try {
-    const sampleDur = Math.min(8, Math.max(2, duration));
-    const { stderr } = await execFileAsync(
-      'ffmpeg',
-      [
-        '-ss',
-        String(Math.max(0, startTime)),
-        '-t',
-        String(sampleDur),
-        '-i',
-        videoPath,
-        '-vf',
-        'fps=1,cropdetect=24:16:0',
-        '-f',
-        'null',
-        '-',
-      ],
-      { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }
+    const sampleDur = Math.min(6, Math.max(2, duration));
+    const { stderr } = await ffmpegSemaphore.run(() =>
+      execFileAsync(
+        'ffmpeg',
+        [
+          '-threads',
+          threads,
+          '-ss',
+          String(Math.max(0, startTime)),
+          '-t',
+          String(sampleDur),
+          '-i',
+          videoPath,
+          '-frames:v',
+          '6',
+          '-vf',
+          'fps=1,cropdetect=24:16:0',
+          '-f',
+          'null',
+          '-',
+        ],
+        { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }
+      )
     );
 
     const matches = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
@@ -446,13 +565,23 @@ export async function renderVerticalClipWithEffects(options: {
   const hasMusic = Boolean(options.musicTrackPath);
   const musicVol = Math.min(0.8, Math.max(0.02, Number(options.musicVolume ?? 0.18)));
   const noiseReduce = options.enableNoiseReduction !== false;
+  const threads = String(getFfmpegThreads());
 
-  const args: string[] = ['-y', '-ss', String(start), '-t', String(duration), '-i', options.sourceVideoPath];
+  const args: string[] = [
+    '-y',
+    '-threads',
+    threads,
+    '-ss',
+    String(start),
+    '-t',
+    String(duration),
+    '-i',
+    options.sourceVideoPath,
+  ];
   if (options.musicTrackPath) {
     args.push('-stream_loop', '-1', '-t', String(duration), '-i', options.musicTrackPath);
   }
 
-  // Video filter graph -> true 1080x1920 9:16 output (+ smart crop & ASS subtitles)
   const filterParts: string[] = [];
   if (framingMode === 'blur_backdrop') {
     filterParts.push(
@@ -473,7 +602,6 @@ export async function renderVerticalClipWithEffects(options: {
     filterParts.push('[v_framed]null[v_out]');
   }
 
-  // Audio filter graph -> highpass + optional afftdn noise reduction + speech loudnorm + optional ducked BGM
   const fadeOutStart = Math.max(0.2, duration - 1.0).toFixed(2);
   const voiceCleanFilter = noiseReduce ? 'highpass=f=80,afftdn=nf=-22,' : '';
   let audioMapTarget: string | null = null;
@@ -518,13 +646,22 @@ export async function renderVerticalClipWithEffects(options: {
     '30',
     '-vsync',
     'cfr',
+    '-max_muxing_queue_size',
+    '1024',
     '-shortest',
     '-movflags',
     '+faststart',
     options.outputClipPath
   );
 
-  await execFileAsync('ffmpeg', args, { timeout: 240000, maxBuffer: 8 * 1024 * 1024 });
+  try {
+    await ffmpegSemaphore.run(() =>
+      execFileAsync('ffmpeg', args, { timeout: 240000, maxBuffer: 8 * 1024 * 1024 })
+    );
+  } catch (err) {
+    await fsp.rm(options.outputClipPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function validateRenderedClipFile(clipPath: string): Promise<VideoProbeMetadata> {
@@ -558,5 +695,3 @@ export async function cutHighlightClip(
     framingMode: 'crop_center',
   });
 }
-
-

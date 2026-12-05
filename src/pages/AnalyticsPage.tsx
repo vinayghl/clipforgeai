@@ -19,7 +19,7 @@ import {
 import { formatTimestamp } from '../utils/formatters';
 
 export function AnalyticsPage() {
-  const { schedules, publishingLogs, youtubeAccounts, settings } = useStudioData();
+  const { schedules, publishingLogs, autoPipelineJobs, youtubeAccounts, settings } = useStudioData();
   const tz = settings?.timezone || 'Asia/Kolkata';
 
   const connectedChannel = useMemo(
@@ -35,8 +35,13 @@ export function AnalyticsPage() {
     publishingLogs.forEach((l) => {
       if (l.youtubeVideoId) ids.add(l.youtubeVideoId);
     });
+    autoPipelineJobs.forEach((job) => {
+      job.clips.forEach((clip) => {
+        if (clip.youtubeVideoId) ids.add(clip.youtubeVideoId);
+      });
+    });
     return Array.from(ids);
-  }, [publishingLogs, schedules]);
+  }, [autoPipelineJobs, publishingLogs, schedules]);
 
   const [analytics, setAnalytics] = useState<YouTubeLiveAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -199,7 +204,7 @@ export function AnalyticsPage() {
               <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-white">Published Shorts Performance</h3>
                 <span className="text-[11px] text-slate-500 font-mono-tabular">
-                  Synced {formatTimestamp(new Date(analytics.fetchedAt).toISOString(), tz)}
+                  Synced {formatTimestamp(analytics.syncedAt || analytics.fetchedAt, tz)}
                 </span>
               </div>
 

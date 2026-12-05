@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import { type AuthenticatedRequest, isValidId } from './auth.ts';
+import { DATA_PATHS } from './paths.ts';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -16,50 +17,114 @@ export const YOUTUBE_SCOPES = [
   'https://www.googleapis.com/auth/yt-analytics.readonly',
 ];
 
-const STATE_SECRET =
-  process.env.OAUTH_STATE_SECRET?.trim() ||
-  process.env.TOKEN_ENCRYPTION_KEY?.trim() ||
-  crypto.randomBytes(32).toString('hex');
+function resolveStateSecret(): string {
+  const explicit = process.env.OAUTH_STATE_SECRET?.trim();
+  if (explicit) {
+    return crypto.createHmac('sha256', 'clipforge-oauth-state-v1').update(explicit).digest('hex');
+  }
+  const encKey = process.env.TOKEN_ENCRYPTION_KEY?.trim();
+  if (encKey) {
+    return crypto.createHmac('sha256', 'clipforge-oauth-state-derived-v1').update(encKey).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
 
-const TOKEN_STORE_DIR = path.resolve(process.cwd(), process.env.TOKEN_STORE_DIR || './data/youtube_tokens');
+const STATE_SECRET = resolveStateSecret();
 
 interface PendingStateEntry {
   uid: string;
   exp: number;
 }
 
-const pendingStates = new Map<string, PendingStateEntry>();
+let stateLock: Promise<void> = Promise.resolve();
 
-function pruneStates(nowSec: number): void {
-  for (const [nonce, entry] of pendingStates.entries()) {
-    if (entry.exp < nowSec) {
-      pendingStates.delete(nonce);
-    }
+function withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = stateLock.then(fn, fn);
+  stateLock = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function getStateLedgerPath(): string {
+  return path.join(DATA_PATHS.tokenStoreDir, '.oauth_states.json');
+}
+
+async function readStateLedger(): Promise<Record<string, PendingStateEntry>> {
+  const filePath = getStateLedgerPath();
+  if (!fs.existsSync(filePath)) {
+    return {};
+  }
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, PendingStateEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
   }
 }
 
-function isAllowedOriginUrl(raw: string): string | null {
+async function writeStateLedger(ledger: Record<string, PendingStateEntry>): Promise<void> {
+  await fsp.mkdir(DATA_PATHS.tokenStoreDir, { recursive: true });
+  const filePath = getStateLedgerPath();
+  const tmpPath = `${filePath}.tmp`;
+  await fsp.writeFile(tmpPath, JSON.stringify(ledger), { encoding: 'utf8', mode: 0o600 });
+  await fsp.rename(tmpPath, filePath);
+}
+
+function pruneStateLedger(ledger: Record<string, PendingStateEntry>, nowSec: number): Record<string, PendingStateEntry> {
+  const clean: Record<string, PendingStateEntry> = {};
+  for (const [nonce, entry] of Object.entries(ledger)) {
+    if (entry && typeof entry.exp === 'number' && entry.exp >= nowSec) {
+      clean[nonce] = entry;
+    }
+  }
+  return clean;
+}
+
+export function getAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl && appUrl !== 'MY_APP_URL') {
+    try {
+      allowed.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  const extra = process.env.CORS_ORIGINS?.trim();
+  if (extra) {
+    for (const part of extra.split(',')) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      try {
+        allowed.add(new URL(cleaned).origin);
+      } catch {
+        // Ignore malformed entry
+      }
+    }
+  }
+  return allowed;
+}
+
+export function isAllowedOriginUrl(raw: string): string | null {
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return null;
     }
     const host = parsed.hostname.toLowerCase();
-    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    const isProduction = process.env.NODE_ENV === 'production';
+    const isLocal = !isProduction && (host === 'localhost' || host === '127.0.0.1');
     const isRunApp = host.endsWith('.run.app');
-    let matchesAppUrl = false;
-    const appUrl = process.env.APP_URL?.trim();
-    if (appUrl && appUrl !== 'MY_APP_URL') {
-      try {
-        matchesAppUrl = new URL(appUrl).host.toLowerCase() === parsed.host.toLowerCase();
-      } catch {
-        matchesAppUrl = false;
-      }
-    }
-    if (!isRunApp && !isLocal && !matchesAppUrl) {
+    const isOnRender = host.endsWith('.onrender.com');
+    const explicitlyAllowed = getAllowedOrigins().has(parsed.origin);
+
+    if (!isRunApp && !isOnRender && !isLocal && !explicitlyAllowed) {
       return null;
     }
-    const protocol = isRunApp ? 'https:' : parsed.protocol;
+    const protocol = isRunApp || isOnRender ? 'https:' : parsed.protocol;
     return `${protocol}//${parsed.host}`;
   } catch {
     return null;
@@ -67,9 +132,13 @@ function isAllowedOriginUrl(raw: string): string | null {
 }
 
 export function resolveYouTubeRedirectUri(req?: Request): string {
+  const isProduction = process.env.NODE_ENV === 'production';
   const explicit = process.env.YOUTUBE_REDIRECT_URI?.trim();
   if (explicit && !explicit.includes('localhost:8000')) {
-    return explicit;
+    const explicitIsLocal = explicit.includes('localhost') || explicit.includes('127.0.0.1');
+    if (!isProduction || !explicitIsLocal) {
+      return explicit;
+    }
   }
 
   // 1. Prefer validated browser origin query parameter when called from frontend
@@ -104,24 +173,31 @@ export function resolveYouTubeRedirectUri(req?: Request): string {
       : typeof forwardedProtoRaw === 'string'
         ? forwardedProtoRaw.split(',')[0].trim()
         : req?.protocol || 'https';
-    const candidate = `${hostHeader.includes('.run.app') ? 'https' : forwardedProto}://${hostHeader}`;
+    const forceHttps = hostHeader.includes('.run.app') || hostHeader.includes('.onrender.com');
+    const candidate = `${forceHttps ? 'https' : forwardedProto}://${hostHeader}`;
     const validFromHost = isAllowedOriginUrl(candidate);
     if (validFromHost && !hostHeader.startsWith('localhost:')) {
       return `${validFromHost}/api/youtube/callback`;
     }
   }
 
-  // 3. Fall back to APP_URL injected by Cloud Run / AI Studio
+  // 3. Fall back to APP_URL injected by Render / Cloud Run / AI Studio
   const appUrl = process.env.APP_URL?.trim();
   if (appUrl && appUrl !== 'MY_APP_URL') {
     return `${appUrl.replace(/\/+$/, '')}/api/youtube/callback`;
   }
 
-  // 4. Local Express port 3000 fallback
-  if (hostHeader) {
-    return `http://${hostHeader}/api/youtube/callback`;
+  // 4. Local Express port 3000 fallback (development only)
+  if (!isProduction) {
+    if (hostHeader) {
+      return `http://${hostHeader}/api/youtube/callback`;
+    }
+    return 'http://localhost:3000/api/youtube/callback';
   }
-  return 'http://localhost:3000/api/youtube/callback';
+
+  throw new Error(
+    'Unable to determine production YouTube OAuth redirect URI. Set YOUTUBE_REDIRECT_URI or APP_URL on the server.'
+  );
 }
 
 function deriveAesKey(): Buffer {
@@ -163,30 +239,39 @@ function getUserTokenFile(uid: string): string {
   if (!isValidId(uid)) {
     throw new Error('Invalid uid.');
   }
-  const resolved = path.resolve(TOKEN_STORE_DIR, `${uid}.enc.json`);
-  if (!resolved.startsWith(TOKEN_STORE_DIR + path.sep)) {
+  const root = DATA_PATHS.tokenStoreDir;
+  const resolved = path.resolve(root, `${uid}.enc.json`);
+  if (!resolved.startsWith(root + path.sep)) {
     throw new Error('Path traversal rejected.');
   }
   return resolved;
 }
 
-function createSignedState(uid: string, redirectUri: string): string {
+async function createSignedState(uid: string, redirectUri: string, appOrigin?: string): Promise<string> {
   if (!isValidId(uid)) {
     throw new Error('Invalid uid.');
   }
   const nowSec = Math.floor(Date.now() / 1000);
-  pruneStates(nowSec);
-
   const exp = nowSec + 600;
   const nonce = crypto.randomBytes(24).toString('base64url');
-  pendingStates.set(nonce, { uid, exp });
 
-  const body = Buffer.from(JSON.stringify({ uid, nonce, exp, redirectUri })).toString('base64url');
+  await withStateLock(async () => {
+    const ledger = pruneStateLedger(await readStateLedger(), nowSec);
+    ledger[nonce] = { uid, exp };
+    await writeStateLedger(ledger);
+  });
+
+  const safeOrigin = appOrigin ? isAllowedOriginUrl(appOrigin) || '' : '';
+  const body = Buffer.from(
+    JSON.stringify({ uid, nonce, exp, redirectUri, appOrigin: safeOrigin })
+  ).toString('base64url');
   const sig = crypto.createHmac('sha256', STATE_SECRET).update(body).digest('hex');
   return `${body}.${sig}`;
 }
 
-function verifyAndConsumeState(state: string): { uid: string; redirectUri?: string } {
+export async function verifyAndConsumeState(
+  state: string
+): Promise<{ uid: string; redirectUri?: string; appOrigin?: string }> {
   if (!state || !state.includes('.')) {
     throw new Error('Missing or malformed OAuth state parameter.');
   }
@@ -201,30 +286,52 @@ function verifyAndConsumeState(state: string): { uid: string; redirectUri?: stri
     throw new Error('Invalid OAuth state signature.');
   }
 
-  const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+  let parsed: {
     uid?: string;
     nonce?: string;
     exp?: number;
     redirectUri?: string;
+    appOrigin?: string;
   };
+  try {
+    parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('Corrupted OAuth state payload.');
+  }
+
   if (!parsed.uid || !isValidId(parsed.uid) || !parsed.nonce || !parsed.exp) {
     throw new Error('Corrupted OAuth state payload.');
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  pruneStates(nowSec);
   if (parsed.exp < nowSec) {
-    pendingStates.delete(parsed.nonce);
+    await withStateLock(async () => {
+      const ledger = pruneStateLedger(await readStateLedger(), nowSec);
+      delete ledger[parsed.nonce!];
+      await writeStateLedger(ledger);
+    });
     throw new Error('OAuth state has expired. Please restart authorization.');
   }
 
-  const entry = pendingStates.get(parsed.nonce);
-  pendingStates.delete(parsed.nonce);
-  if (!entry || entry.uid !== parsed.uid) {
+  const consumedEntry = await withStateLock(async () => {
+    const ledger = pruneStateLedger(await readStateLedger(), nowSec);
+    const entry = ledger[parsed.nonce!];
+    if (entry) {
+      delete ledger[parsed.nonce!];
+      await writeStateLedger(ledger);
+    }
+    return entry;
+  });
+
+  if (!consumedEntry || consumedEntry.uid !== parsed.uid) {
     throw new Error('OAuth state nonce is unknown or already consumed.');
   }
 
-  return { uid: parsed.uid, redirectUri: parsed.redirectUri };
+  return {
+    uid: parsed.uid,
+    redirectUri: parsed.redirectUri,
+    appOrigin: parsed.appOrigin,
+  };
 }
 
 function escapeHtml(value: string): string {
@@ -240,6 +347,7 @@ function sendOAuthBridgeHtml(
   res: Response,
   ok: boolean,
   payload: Record<string, unknown>,
+  targetOrigin?: string,
   statusCode = 200
 ): void {
   const title = ok ? 'YouTube Connected' : 'YouTube Connection Failed';
@@ -251,6 +359,8 @@ function sendOAuthBridgeHtml(
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026');
+  const validatedTarget = targetOrigin ? isAllowedOriginUrl(targetOrigin) : null;
+  const safeOriginJson = JSON.stringify(validatedTarget || '').replace(/</g, '\\u003c');
   const messageType = ok ? 'YOUTUBE_OAUTH_SUCCESS' : 'YOUTUBE_OAUTH_ERROR';
 
   res.status(statusCode).type('html').send(`<!doctype html>
@@ -281,8 +391,10 @@ function sendOAuthBridgeHtml(
     <script>
       (function () {
         var data = ${safeJson};
-        if (window.opener) {
-          window.opener.postMessage({ type: "${messageType}", payload: data }, "*");
+        var explicitOrigin = ${safeOriginJson};
+        var targetOrigin = explicitOrigin || window.location.origin;
+        if (window.opener && targetOrigin) {
+          window.opener.postMessage({ type: "${messageType}", payload: data }, targetOrigin);
           window.close();
         } else {
           var note = document.getElementById("fallback-note");
@@ -299,7 +411,7 @@ function getOAuthCredentials(): { clientId: string; clientSecret: string } {
   const clientSecret = process.env.YOUTUBE_CLIENT_SECRET?.trim() || '';
   if (!clientId || !clientSecret) {
     throw new Error(
-      'YouTube OAuth is not configured. Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in Settings > Secrets.'
+      'YouTube OAuth is not configured. Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in backend environment variables.'
     );
   }
   return { clientId, clientSecret };
@@ -337,7 +449,7 @@ async function saveStoredConnection(
   scope: string,
   channel: StoredRecord['channel']
 ): Promise<StoredRecord> {
-  await fsp.mkdir(TOKEN_STORE_DIR, { recursive: true });
+  await fsp.mkdir(DATA_PATHS.tokenStoreDir, { recursive: true });
   const filePath = getUserTokenFile(uid);
   const existing = await readStoredConnection(uid).catch(() => null);
 
@@ -376,7 +488,9 @@ export async function handleYouTubeAuthUrl(req: AuthenticatedRequest, res: Respo
     const { clientId } = getOAuthCredentials();
     deriveAesKey();
     const redirectUri = resolveYouTubeRedirectUri(req);
-    const state = createSignedState(req.user.uid, redirectUri);
+    const originQuery = typeof req.query?.origin === 'string' ? req.query.origin : '';
+    const appOrigin = originQuery || (typeof req.headers.origin === 'string' ? req.headers.origin : '');
+    const state = await createSignedState(req.user.uid, redirectUri, appOrigin);
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -402,7 +516,7 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
   const error = typeof req.query.error === 'string' ? req.query.error : '';
   const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
   if (error) {
-    sendOAuthBridgeHtml(res, false, { error: errorDesc || `Google OAuth returned: ${error}` }, 400);
+    sendOAuthBridgeHtml(res, false, { error: errorDesc || `Google OAuth returned: ${error}` }, undefined, 400);
     return;
   }
 
@@ -413,13 +527,17 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
       res,
       false,
       { error: "Missing required 'code' or 'state' query parameters from Google OAuth." },
+      undefined,
       400
     );
     return;
   }
 
+  let appOrigin: string | undefined;
   try {
-    const { uid, redirectUri: stateRedirectUri } = verifyAndConsumeState(state);
+    const verified = await verifyAndConsumeState(state);
+    const { uid, redirectUri: stateRedirectUri } = verified;
+    appOrigin = verified.appOrigin;
     const { clientId, clientSecret } = getOAuthCredentials();
     const redirectUri = stateRedirectUri || resolveYouTubeRedirectUri(req);
 
@@ -510,13 +628,10 @@ export async function handleYouTubeCallback(req: Request, res: Response): Promis
       channelSummary
     );
 
-    sendOAuthBridgeHtml(res, true, {
-      connected: true,
-      ...channelSummary,
-    });
+    sendOAuthBridgeHtml(res, true, { connected: true, ...channelSummary }, appOrigin, 200);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'OAuth callback failed.';
-    sendOAuthBridgeHtml(res, false, { error: message }, 400);
+    sendOAuthBridgeHtml(res, false, { error: message }, appOrigin, 400);
   }
 }
 
@@ -533,10 +648,19 @@ export async function handleYouTubeStatus(req: AuthenticatedRequest, res: Respon
   );
 
   const stored = await readStoredConnection(req.user.uid).catch(() => null);
+  let redirectUri = '';
+  try {
+    redirectUri = resolveYouTubeRedirectUri(req);
+  } catch {
+    redirectUri = '';
+  }
+
   res.json({
     configured,
-    redirectUri: resolveYouTubeRedirectUri(req),
-    fastapiLocalRedirectUri: 'http://localhost:8000/api/youtube/callback',
+    redirectUri,
+    ...(process.env.NODE_ENV !== 'production'
+      ? { fastapiLocalRedirectUri: 'http://localhost:8000/api/youtube/callback' }
+      : {}),
     connected: stored?.status === 'connected',
     status: stored?.status || 'disconnected',
     channel: stored?.channel || null,
@@ -640,6 +764,12 @@ export async function handleYouTubeDisconnect(req: AuthenticatedRequest, res: Re
   }
 
   res.json({ connected: false, status: 'disconnected' });
+}
+
+export async function isYouTubeChannelConnected(uid: string): Promise<boolean> {
+  if (!isValidId(uid)) return false;
+  const stored = await readStoredConnection(uid).catch(() => null);
+  return Boolean(stored && stored.status === 'connected');
 }
 
 export async function getValidYouTubeAccessToken(uid: string): Promise<{

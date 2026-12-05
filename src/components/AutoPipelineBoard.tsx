@@ -117,7 +117,7 @@ export function AutoPipelineBoard({
                   <span className="font-mono-tabular">{job.progress}%</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">
-                    Highlights: {job.detectedHighlightsCount}
+                    {job.splitMode === 'ai_highlights' ? 'Highlights' : 'Clips'}: {job.detectedHighlightsCount}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">
@@ -140,7 +140,7 @@ export function AutoPipelineBoard({
 
               <div className="flex items-center gap-3 shrink-0">
                 <span className="text-[11px] font-mono-tabular text-slate-500">
-                  {formatTimestamp(new Date(job.updatedAt).toISOString(), timeZone)}
+                  {formatTimestamp(job.updatedAt, timeZone)}
                 </span>
                 {canRetry && (
                   <button
@@ -201,7 +201,7 @@ export function AutoPipelineBoard({
 
             {/* Per-Clip Independent Processing & Publishing Rows */}
             {job.clips.length > 0 && (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-white/[0.06] text-[11px] font-medium text-slate-400">

@@ -1,0 +1,59 @@
+services:
+  - type: web
+    name: clipforge-ai
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_URL
+        value: https://clipforgeai-a06v.onrender.com
+      - key: CORS_ORIGINS
+        value: https://clipforgeai-a06v.onrender.com
+      - key: YOUTUBE_REDIRECT_URI
+        value: https://clipforgeai-a06v.onrender.com/api/youtube/callback
+      - key: FIREBASE_PROJECT_ID
+        value: airy-envelope-j7jcg
+      - key: STORAGE_PROVIDER
+        value: s3
+      - key: FFMPEG_CONCURRENCY
+        value: "1"
+      - key: PIPELINE_CONCURRENCY
+        value: "1"
+      - key: FFMPEG_THREADS
+        value: "2"
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "1024"
+      - key: AUTO_CLEANUP_SOURCE_AFTER_PUBLISH
+        value: "false"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: YOUTUBE_CLIENT_ID
+        sync: false
+      - key: YOUTUBE_CLIENT_SECRET
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        generateValue: true
+      - key: MEDIA_SIGNING_SECRET
+        generateValue: true
+      - key: OAUTH_STATE_SECRET
+        generateValue: true
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+    # Optional alternative to S3/R2 on Starter+ paid Render plans:
+    # disk:
+    #   name: clipforge-media
+    #   mountPath: /var/data
+    #   sizeGB: 10

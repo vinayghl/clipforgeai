@@ -1,22 +1,30 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import { buildSequentialClipPlan } from './autoPipeline.ts';
 import { createMediaToken, isValidId } from './auth.ts';
 import {
+  detectExistingBurnedInCaptions,
   detectHighlightsFromTranscript,
   extractReadableGeminiError,
   transcribeAudioChunks,
   type TranscriptSegment,
 } from './geminiPipeline.ts';
 import {
+  analyzeVideoFraming,
   detectMediaBoundaryMarkers,
   extractAudioChunksForTranscription,
+  extractAudioSegmentForClip,
   extractPreviewThumbnail,
+  extractSampleFramesForCaptionCheck,
   generateAssSubtitleFile,
   probeVideoFile,
   renderVerticalClipWithEffects,
   type SubtitleCue,
   type SubtitlePreset,
+  type VerticalFramingMode,
 } from './media.ts';
+import { getAutomationSettings } from './publishGuard.ts';
+import { pipelineSemaphore } from './resourceLimiter.ts';
 import type { StorageProvider } from './storage.ts';
 
 export type PipelineStage =
@@ -41,6 +49,8 @@ export interface GeneratedClipResult {
   thumbnailPath: string;
   mediaToken: string;
   transcriptSnippet?: string;
+  framingMode?: VerticalFramingMode;
+  hasExistingCaptions?: boolean;
 }
 
 export interface HighlightJobSnapshot {
@@ -103,16 +113,20 @@ export function startHighlightPipelineJob(
   jobStore.set(jobId, snapshot);
   activeVideoJobMap.set(key, jobId);
 
-  void executeHighlightJob(
-    snapshot,
-    storage,
-    options?.maxClips ?? 5,
-    options?.subtitleStyle ?? 'clean'
-  ).finally(() => {
-    if (activeVideoJobMap.get(key) === jobId) {
-      activeVideoJobMap.delete(key);
-    }
-  });
+  void pipelineSemaphore
+    .run(() =>
+      executeHighlightJob(
+        snapshot,
+        storage,
+        options?.maxClips ?? 5,
+        options?.subtitleStyle ?? 'clean'
+      )
+    )
+    .finally(() => {
+      if (activeVideoJobMap.get(key) === jobId) {
+        activeVideoJobMap.delete(key);
+      }
+    });
 
   return snapshot;
 }
@@ -157,37 +171,91 @@ async function executeHighlightJob(
     }
 
     const probe = await probeVideoFile(videoPath);
-    if (!probe.hasAudio) {
+    const settings = await getAutomationSettings(job.uid);
+    const isSequential = settings.splitMode !== 'ai_highlights';
+
+    if (!isSequential && !probe.hasAudio) {
       throw new Error('Source video does not contain an audio stream for speech transcription.');
     }
-    if (probe.duration < 5) {
-      throw new Error('Source video is shorter than 5 seconds and cannot be segmented into highlights.');
+    if (probe.duration < 3) {
+      throw new Error('Source video is shorter than 3 seconds and cannot be segmented into clips.');
     }
 
-    // Stage 1: Extract compact MP3 audio + scene/silence boundary markers
-    update({ stage: 'audio_extraction', progress: 20 });
-    audioDir = await storage.getTempAudioDir(job.uid, job.sourceVideoId);
-    const [audioChunks, markers] = await Promise.all([
-      extractAudioChunksForTranscription(videoPath, audioDir, probe.duration),
-      detectMediaBoundaryMarkers(videoPath),
-    ]);
+    let hasExistingCaptions = Boolean(probe.hasEmbeddedSubtitles);
+    let segments: TranscriptSegment[] = [];
+    let highlights: Array<{
+      startTime: number;
+      endTime: number;
+      duration: number;
+      title: string;
+      description: string;
+      highlightScore: number;
+      reason: string;
+    }> = [];
 
-    // Stage 2: Transcribe speech using Gemini Audio Transcription
-    update({ stage: 'transcription', progress: 45 });
-    const segments = await transcribeAudioChunks(audioChunks);
-    update({ transcriptSegments: segments, progress: 65 });
+    if (isSequential) {
+      if (!hasExistingCaptions && settings.autoSubtitlesEnabled !== false) {
+        audioDir = await storage.getTempAudioDir(job.uid, job.sourceVideoId);
+        const sampleFrames = await extractSampleFramesForCaptionCheck(videoPath, audioDir, probe.duration);
+        if (sampleFrames.length > 0) {
+          const captionCheck = await detectExistingBurnedInCaptions(sampleFrames).catch(() => ({
+            hasExistingCaptions: false,
+            confidence: 0,
+            reason: '',
+          }));
+          hasExistingCaptions = captionCheck.hasExistingCaptions;
+        }
+      }
 
-    // Stage 3: Identify interesting highlights with structured JSON output
-    update({ stage: 'highlight_detection', progress: 72 });
-    const highlights = await detectHighlightsFromTranscript({
-      segments,
-      videoDuration: probe.duration,
-      markers,
-      maxClips,
-    });
+      highlights = buildSequentialClipPlan({
+        durationSeconds: probe.duration,
+        intervalSeconds: settings.sequentialClipSeconds,
+        maxClips: settings.splitUntilEnd ? 240 : maxClips,
+        splitUntilEnd: settings.splitUntilEnd,
+        sourceVideoName: job.sourceVideoId,
+      });
 
-    // Stage 4: Render vertical 9:16 1080x1920 clips + burned-in ASS subtitles + thumbnails
-    update({ stage: 'clip_rendering', progress: 80 });
+      update({ stage: 'clip_rendering', progress: 30 });
+    } else {
+      update({ stage: 'audio_extraction', progress: 20 });
+      audioDir = await storage.getTempAudioDir(job.uid, job.sourceVideoId);
+      const [audioChunks, markers, sampleFrames] = await Promise.all([
+        extractAudioChunksForTranscription(videoPath, audioDir, probe.duration),
+        detectMediaBoundaryMarkers(videoPath),
+        probe.hasEmbeddedSubtitles
+          ? Promise.resolve([] as string[])
+          : extractSampleFramesForCaptionCheck(videoPath, audioDir, probe.duration),
+      ]);
+
+      if (!hasExistingCaptions && sampleFrames.length > 0) {
+        const captionCheck = await detectExistingBurnedInCaptions(sampleFrames).catch(() => ({
+          hasExistingCaptions: false,
+          confidence: 0,
+          reason: '',
+        }));
+        hasExistingCaptions = captionCheck.hasExistingCaptions;
+      }
+
+      update({ stage: 'transcription', progress: 45 });
+      segments = await transcribeAudioChunks(audioChunks);
+      update({ transcriptSegments: segments, progress: 65 });
+
+      if (audioDir) {
+        await fsp.rm(audioDir, { recursive: true, force: true }).catch(() => undefined);
+        audioDir = '';
+      }
+
+      update({ stage: 'highlight_detection', progress: 72 });
+      highlights = await detectHighlightsFromTranscript({
+        segments,
+        videoDuration: probe.duration,
+        markers,
+        maxClips,
+      });
+
+      update({ stage: 'clip_rendering', progress: 80 });
+    }
+
     const renderedClips: GeneratedClipResult[] = [];
     for (let i = 0; i < highlights.length; i += 1) {
       const h = highlights[i];
@@ -196,9 +264,42 @@ async function executeHighlightJob(
       const outputAssPath = storage.getClipSubtitlePath(job.uid, clipId);
       const outputThumbPath = storage.getClipThumbnailPath(job.uid, clipId);
 
-      const clipCues = sliceRelativeSubtitleCues(segments, h.startTime, h.endTime);
+      const framingPlan = await analyzeVideoFraming(
+        videoPath,
+        probe.width,
+        probe.height,
+        h.startTime,
+        h.duration
+      );
+
+      let clipCues = sliceRelativeSubtitleCues(segments, h.startTime, h.endTime);
+      if (
+        isSequential &&
+        !hasExistingCaptions &&
+        probe.hasAudio &&
+        settings.autoSubtitlesEnabled !== false &&
+        clipCues.length === 0
+      ) {
+        const clipAudioPath = `${storage.tempRoot}/${clipId}_sub.mp3`;
+        try {
+          await fsp.mkdir(storage.tempRoot, { recursive: true });
+          const audioChunk = await extractAudioSegmentForClip(
+            videoPath,
+            clipAudioPath,
+            h.startTime,
+            h.duration
+          );
+          const segs = await transcribeAudioChunks([audioChunk]);
+          clipCues = sliceRelativeSubtitleCues(segs, h.startTime, h.endTime);
+        } catch {
+          // Proceed without subtitles on silent or transient error
+        } finally {
+          await fsp.rm(clipAudioPath, { force: true }).catch(() => undefined);
+        }
+      }
+
       let assPathToBurn: string | null = null;
-      if (clipCues.length > 0) {
+      if (!hasExistingCaptions && settings.autoSubtitlesEnabled !== false && clipCues.length > 0) {
         await generateAssSubtitleFile(outputAssPath, clipCues, subtitleStyle);
         assPathToBurn = outputAssPath;
       }
@@ -209,11 +310,13 @@ async function executeHighlightJob(
         startTime: h.startTime,
         duration: h.duration,
         hasAudio: probe.hasAudio,
-        framingMode: 'crop_center',
+        framingMode: framingPlan.framingMode,
+        cropXNormalized: framingPlan.cropXNormalized,
         subtitleAssPath: assPathToBurn,
       });
 
       await extractPreviewThumbnail(outputClipPath, outputThumbPath, h.duration).catch(() => undefined);
+      await storage.syncClipArtifactsToRemote(job.uid, clipId);
 
       renderedClips.push({
         clipId,
@@ -229,9 +332,12 @@ async function executeHighlightJob(
         thumbnailPath: `/thumbnails/${job.uid}/${clipId}.jpg`,
         mediaToken: createMediaToken(job.uid, clipId, 7200),
         transcriptSnippet: clipCues.map((c) => c.text).join(' ').slice(0, 800),
+        framingMode: framingPlan.framingMode,
+        hasExistingCaptions,
       });
 
-      const pct = 80 + Math.round(((i + 1) / highlights.length) * 19);
+      const basePct = isSequential ? 30 : 80;
+      const pct = basePct + Math.round(((i + 1) / Math.max(1, highlights.length)) * (99 - basePct));
       update({ progress: Math.min(99, pct), clips: [...renderedClips] });
     }
 

@@ -21,9 +21,16 @@ export function formatDuration(seconds: number): string {
   return `${pad(mins)}:${pad(secs)}`;
 }
 
-export function formatTimestamp(ts?: Timestamp | string | null, timeZone = 'Asia/Kolkata'): string {
-  if (!ts) return 'Pending';
-  const date = typeof ts === 'string' ? new Date(ts) : ts.toDate ? ts.toDate() : null;
+export function formatTimestamp(ts?: Timestamp | string | number | null, timeZone = 'Asia/Kolkata'): string {
+  if (ts === null || ts === undefined || ts === '') return 'Pending';
+  const date =
+    typeof ts === 'number'
+      ? new Date(ts)
+      : typeof ts === 'string'
+        ? new Date(ts)
+        : ts.toDate
+          ? ts.toDate()
+          : null;
   if (!date || Number.isNaN(date.getTime())) return 'Pending';
   try {
     return new Intl.DateTimeFormat('en-IN', {

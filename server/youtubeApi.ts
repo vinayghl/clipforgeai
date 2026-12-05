@@ -19,6 +19,14 @@ export interface YouTubeUploadResult {
   publishAt?: string;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
 export async function uploadClipToYouTubeResumable(input: {
   uid: string;
   clipFilePath: string;
@@ -80,8 +88,8 @@ export async function uploadClipToYouTubeResumable(input: {
     throw new Error('YouTube did not return a resumable upload session URL.');
   }
 
-  // Step 2: Upload MP4 in 8 MiB chunks using Content-Range (resumable protocol)
-  const chunkSize = 8 * 1024 * 1024;
+  // Step 2: Upload MP4 in 4 MiB chunks (low RAM footprint) with exponential backoff on transient chunk failures
+  const chunkSize = 4 * 1024 * 1024;
   const fh = await fsp.open(input.clipFilePath, 'r');
   let offset = 0;
   let uploadedVideoJson: { id?: string; status?: { privacyStatus?: string } } | null = null;
@@ -96,15 +104,33 @@ export async function uploadClipToYouTubeResumable(input: {
       const slice = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
       const endByte = offset + bytesRead - 1;
 
-      const chunkResp = await fetch(uploadLocation, {
-        method: 'PUT',
-        headers: {
-          'Content-Length': String(bytesRead),
-          'Content-Type': 'video/mp4',
-          'Content-Range': `bytes ${offset}-${endByte}/${fileSize}`,
-        },
-        body: slice,
-      });
+      let chunkResp: globalThis.Response | null = null;
+      let lastNetErr: unknown = null;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          chunkResp = await fetch(uploadLocation, {
+            method: 'PUT',
+            headers: {
+              'Content-Length': String(bytesRead),
+              'Content-Type': 'video/mp4',
+              'Content-Range': `bytes ${offset}-${endByte}/${fileSize}`,
+            },
+            body: slice,
+          });
+          if (chunkResp.status === 308 || chunkResp.ok || !isTransientStatus(chunkResp.status)) {
+            break;
+          }
+        } catch (netErr) {
+          lastNetErr = netErr;
+        }
+        if (attempt < 3) {
+          await sleep(1000 * Math.pow(2, attempt - 1));
+        }
+      }
+
+      if (!chunkResp) {
+        throw lastNetErr instanceof Error ? lastNetErr : new Error('Network failure during YouTube chunk upload.');
+      }
 
       if (chunkResp.status === 308) {
         offset += bytesRead;

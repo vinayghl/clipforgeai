@@ -15,7 +15,18 @@ celery_app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    broker_connection_retry_on_startup=True,
 )
+
+
+def _resolve_processed_dir() -> Path:
+    explicit = os.getenv("PROCESSED_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    base = (os.getenv("RENDER_DISK_PATH", "") or os.getenv("DATA_DIR", "")).strip()
+    if base:
+        return Path(base) / "processed"
+    return Path("./processed")
 
 
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=15)
@@ -44,7 +55,8 @@ def edit_and_publish_clip_task(
     )
 
     clip_id = clip_spec.get("clipId") or f"clip_{uuid.uuid4().hex}"
-    out_dir = Path(os.getenv("PROCESSED_DIR", "./processed")) / uid
+    out_dir = _resolve_processed_dir() / uid
+    out_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / f"{clip_id}.mp4"
     out_ass = out_dir / f"{clip_id}.ass"
 

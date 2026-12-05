@@ -9,7 +9,7 @@ export const BLUEPRINT_CONSTRAINTS = {
   ERROR_MESSAGE_MAX_LENGTH: 1000,
   TIMEZONE_MAX_LENGTH: 64,
   DAILY_LIMIT_MIN: 1,
-  DAILY_LIMIT_MAX: 25,
+  DAILY_LIMIT_MAX: 250,
   PREFERRED_SLOTS_MAX: 12,
   SUBTITLE_STYLES: ['clean', 'creator', 'minimal'] as const,
 } as const;
@@ -209,10 +209,16 @@ export const AUTO_PIPELINE_STAGES = [
 
 export type AutoPipelineStage = (typeof AUTO_PIPELINE_STAGES)[number];
 export type PublishFrequencyMode = 'immediate' | 'spaced' | 'daily_slots';
+export type SplitMode = 'sequential' | 'ai_highlights';
 
 export interface AutomationSettings {
   autoProcessOnUpload: boolean;
   autoPublishEnabled: boolean;
+  splitMode: SplitMode;
+  sequentialClipSeconds: number;
+  splitUntilEnd: boolean;
+  unlimitedDailyPublish: boolean;
+  autoSubtitlesEnabled: boolean;
   maxClipsPerVideo: number;
   minQualityScore: number;
   minClipDuration: number;
@@ -271,6 +277,7 @@ export interface AutoPipelineJob {
   uid: string;
   sourceVideoId: string;
   sourceVideoName: string;
+  splitMode?: SplitMode;
   stage: AutoPipelineStage;
   status: 'queued' | 'running' | 'completed' | 'partial' | 'failed';
   progress: number;
@@ -284,6 +291,8 @@ export interface AutoPipelineJob {
   detectedHighlightsCount: number;
   clipsGeneratedCount: number;
   clipsPublishedCount: number;
+  hasExistingCaptions?: boolean;
+  captionCheckReason?: string;
   retryCount: number;
   errorMessage?: string;
   clips: AutoPipelineClipItem[];

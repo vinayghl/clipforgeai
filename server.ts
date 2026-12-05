@@ -10,6 +10,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   type AuthenticatedRequest,
   createMediaToken,
+  getConfiguredFirebaseProjectId,
   isValidId,
   requireFirebaseAuth,
   verifyBearerToken,
@@ -20,6 +21,7 @@ import {
   extractFrameAtTimestamp,
   extractPreviewThumbnail,
   generateAssSubtitleFile,
+  isLandscapeWidescreen,
   probeAudioFile,
   probeVideoFile,
   renderVerticalClipWithEffects,
@@ -37,6 +39,7 @@ import {
   listAutoPipelineJobs,
   retryAutoPipelineJob,
 } from './server/autoPipeline.ts';
+import { ensureAppDataDirs } from './server/paths.ts';
 import {
   getAutomationSettings,
   recordPublishedClip,
@@ -46,12 +49,13 @@ import {
   deleteServerScheduleItem,
   listUserSchedules,
   startBackgroundScheduler,
+  stopBackgroundScheduler,
   updateServerScheduleStatus,
   updateUserScheduleSettings,
   upsertServerScheduleItem,
   type ServerScheduleStatus,
 } from './server/scheduler.ts';
-import { createStorageProvider, LocalDiskStorage, sanitizeFilename } from './server/storage.ts';
+import { createStorageProvider, sanitizeFilename } from './server/storage.ts';
 import { fetchYouTubeChannelAnalytics, uploadClipToYouTubeResumable, type YouTubePrivacyStatus } from './server/youtubeApi.ts';
 import {
   handleYouTubeAuthUrl,
@@ -59,9 +63,10 @@ import {
   handleYouTubeDisconnect,
   handleYouTubeRefresh,
   handleYouTubeStatus,
+  isAllowedOriginUrl,
 } from './server/youtubeOAuth.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const MAX_UPLOAD_MB = Math.max(50, Number(process.env.MAX_UPLOAD_SIZE_MB || '2048'));
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 
@@ -78,20 +83,50 @@ const ALLOWED_MIME_TYPES = new Set([
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
 
   const storage = createStorageProvider();
-  await storage.ensureDirs();
-  const tempUploadDir =
-    storage instanceof LocalDiskStorage ? storage.tempRoot : path.resolve(process.cwd(), './uploads/.tmp');
-  await fsp.mkdir(tempUploadDir, { recursive: true });
+  await Promise.all([storage.ensureDirs(), ensureAppDataDirs()]);
+  await storage.cleanupStaleTempFiles().catch(() => undefined);
 
   const ffmpegAvailable = await checkFfmpegAvailable();
+
+  // Security headers (preserve iframe embed compatibility for AI Studio Preview)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Strict origin-allowlisted CORS for /api routes (no wildcard '*' with credentials)
+  app.use('/api', (req, res, next) => {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader) {
+      const validated = isAllowedOriginUrl(originHeader);
+      if (validated) {
+        res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
+      } else if (req.method === 'OPTIONS') {
+        res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+        return;
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.use(express.json({ limit: '1mb' }));
 
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 120,
+    max: 150,
+    skip: (req) => req.path.startsWith('/videos/upload/chunk/'),
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many requests. Please slow down.' },
@@ -105,7 +140,71 @@ async function startServer() {
     message: { error: 'Upload rate limit reached. Please try again in a few minutes.' },
   });
 
+  const chunkUploadLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 2500,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Chunk upload rate limit reached. Please slow down.' },
+  });
+
   app.use('/api', apiLimiter);
+
+  const tempUploadDir = storage.tempRoot;
+  await fsp.mkdir(tempUploadDir, { recursive: true });
+
+  interface ChunkUploadSession {
+    uploadId: string;
+    uid: string;
+    videoId: string;
+    safeFilename: string;
+    originalName: string;
+    mimeType: string;
+    fileSize: number;
+    chunkSize: number;
+    totalChunks: number;
+    autoStart: boolean;
+    receivedChunks: number[];
+    createdAt: number;
+  }
+
+  const chunkSessionLocks = new Map<string, Promise<void>>();
+
+  function withChunkSessionLock<T>(uploadId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = chunkSessionLocks.get(uploadId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current, () => current);
+    chunkSessionLocks.set(uploadId, chained);
+    return prev.then(fn, fn).finally(() => {
+      release();
+      if (chunkSessionLocks.get(uploadId) === chained) {
+        chunkSessionLocks.delete(uploadId);
+      }
+    });
+  }
+
+  function resolveChunkSessionPaths(uploadId: string): {
+    sessionDir: string;
+    metaPath: string;
+    partPath: string;
+  } {
+    if (!isValidId(uploadId)) {
+      throw new Error('Invalid upload identifier.');
+    }
+    const sessionDir = path.resolve(tempUploadDir, `chunked_${uploadId}`);
+    if (!sessionDir.startsWith(tempUploadDir + path.sep)) {
+      throw new Error('Path traversal rejected.');
+    }
+    const metaPath = path.resolve(sessionDir, '.session.json');
+    const partPath = path.resolve(sessionDir, 'part.bin');
+    if (!metaPath.startsWith(sessionDir + path.sep) || !partPath.startsWith(sessionDir + path.sep)) {
+      throw new Error('Path traversal rejected.');
+    }
+    return { sessionDir, metaPath, partPath };
+  }
 
   const multerStorage = multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -157,6 +256,10 @@ async function startServer() {
   startBackgroundScheduler(storage);
   await initializeAutoPipelineEngine(storage);
 
+  const cleanupTimer = setInterval(() => {
+    void storage.cleanupStaleTempFiles().catch(() => undefined);
+  }, 30 * 60 * 1000);
+
   app.get('/api/health', (_req, res) => {
     const youtubeClientIdConfigured = Boolean(process.env.YOUTUBE_CLIENT_ID?.trim());
     const youtubeClientSecretConfigured = Boolean(process.env.YOUTUBE_CLIENT_SECRET?.trim());
@@ -167,6 +270,7 @@ async function startServer() {
       storageProvider: storage.kind,
       ffmpegAvailable,
       maxUploadSizeMb: MAX_UPLOAD_MB,
+      firebaseConfigured: Boolean(getConfiguredFirebaseProjectId()),
       youtubeOAuthConfigured:
         youtubeClientIdConfigured &&
         youtubeClientSecretConfigured &&
@@ -179,6 +283,337 @@ async function startServer() {
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     });
   });
+
+  app.post(
+    '/api/videos/upload/init',
+    uploadLimiter,
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const rawFilename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+      if (!rawFilename) {
+        res.status(400).json({ error: 'Video filename is required.' });
+        return;
+      }
+
+      const safeFilename = sanitizeFilename(rawFilename);
+      const ext = path.extname(safeFilename).toLowerCase();
+      if (!ALLOWED_EXTENSIONS.has(ext)) {
+        res.status(400).json({
+          error: `Unsupported video format (${ext || 'unknown'}). Allowed: MP4, MOV, MKV, WEBM, M4V.`,
+        });
+        return;
+      }
+
+      const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+      const mimeType = rawMime || 'application/octet-stream';
+      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+        res.status(400).json({ error: `Unsupported MIME type (${mimeType}).` });
+        return;
+      }
+
+      const fileSize = Number(req.body?.fileSize);
+      if (!Number.isInteger(fileSize) || fileSize <= 0 || fileSize > MAX_UPLOAD_BYTES) {
+        res.status(400).json({
+          error: `Invalid file size. Must be between 1 byte and ${MAX_UPLOAD_MB} MB.`,
+        });
+        return;
+      }
+
+      const chunkSize = Number(req.body?.chunkSize);
+      const maxChunkBytes = 10 * 1024 * 1024;
+      if (!Number.isInteger(chunkSize) || chunkSize < 1024 || chunkSize > maxChunkBytes) {
+        res.status(400).json({ error: 'Invalid chunk size (must be between 1 KB and 10 MB).' });
+        return;
+      }
+
+      const totalChunks = Number(req.body?.totalChunks);
+      const expectedTotalChunks = Math.ceil(fileSize / chunkSize);
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > 2048 ||
+        totalChunks !== expectedTotalChunks
+      ) {
+        res.status(400).json({ error: 'Total chunk count does not match fileSize and chunkSize.' });
+        return;
+      }
+
+      const requestedVideoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
+      const videoId = isValidId(requestedVideoId) ? requestedVideoId : `vid_${crypto.randomUUID().replace(/-/g, '')}`;
+      const uploadId = `up_${crypto.randomUUID().replace(/-/g, '')}`;
+      const autoStart = req.body?.autoStart !== 'false' && req.body?.autoStart !== false;
+
+      const { sessionDir, metaPath, partPath } = resolveChunkSessionPaths(uploadId);
+      await fsp.mkdir(sessionDir, { recursive: true });
+      await fsp.writeFile(partPath, Buffer.alloc(0));
+
+      const session: ChunkUploadSession = {
+        uploadId,
+        uid: req.user.uid,
+        videoId,
+        safeFilename,
+        originalName: rawFilename.slice(0, 255),
+        mimeType,
+        fileSize,
+        chunkSize,
+        totalChunks,
+        autoStart,
+        receivedChunks: [],
+        createdAt: Date.now(),
+      };
+      await fsp.writeFile(metaPath, JSON.stringify(session), 'utf8');
+
+      res.status(201).json({
+        uploadId,
+        videoId,
+        chunkSize,
+        totalChunks,
+      });
+    }
+  );
+
+  app.put(
+    '/api/videos/upload/chunk/:uploadId',
+    chunkUploadLimiter,
+    requireFirebaseAuth,
+    express.raw({ type: 'application/octet-stream', limit: '12mb' }),
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const uploadId = String(req.params.uploadId || '');
+      if (!isValidId(uploadId)) {
+        res.status(400).json({ error: 'Invalid upload identifier.' });
+        return;
+      }
+
+      const chunkIndex = Number(req.query.index);
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+        res.status(400).json({ error: 'Invalid chunk index.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Expected raw binary application/octet-stream chunk payload.' });
+        return;
+      }
+
+      const chunkBuffer = req.body;
+      const { metaPath, partPath } = resolveChunkSessionPaths(uploadId);
+
+      try {
+        const result = await withChunkSessionLock(uploadId, async () => {
+          if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+            return { status: 404 as const, error: 'Upload session not found or already completed.' };
+          }
+
+          const rawMeta = await fsp.readFile(metaPath, 'utf8');
+          const session = JSON.parse(rawMeta) as ChunkUploadSession;
+
+          if (session.uid !== req.user!.uid) {
+            return { status: 403 as const, error: 'You do not have permission to write to this upload session.' };
+          }
+
+          if (chunkIndex >= session.totalChunks) {
+            return { status: 400 as const, error: 'Chunk index out of range.' };
+          }
+
+          const offset = chunkIndex * session.chunkSize;
+          const expectedSize =
+            chunkIndex === session.totalChunks - 1
+              ? session.fileSize - offset
+              : session.chunkSize;
+
+          if (chunkBuffer.length !== expectedSize) {
+            return {
+              status: 400 as const,
+              error: `Chunk ${chunkIndex} size mismatch (expected ${expectedSize} bytes, received ${chunkBuffer.length} bytes).`,
+            };
+          }
+
+          const fh = await fsp.open(partPath, 'r+');
+          try {
+            let written = 0;
+            while (written < chunkBuffer.length) {
+              const step = await fh.write(chunkBuffer, written, chunkBuffer.length - written, offset + written);
+              written += step.bytesWritten;
+            }
+          } finally {
+            await fh.close();
+          }
+
+          if (!session.receivedChunks.includes(chunkIndex)) {
+            session.receivedChunks.push(chunkIndex);
+            await fsp.writeFile(metaPath, JSON.stringify(session), 'utf8');
+          }
+
+          return {
+            status: 200 as const,
+            receivedCount: session.receivedChunks.length,
+            totalChunks: session.totalChunks,
+          };
+        });
+
+        if (result.status !== 200) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+
+        res.json({
+          uploadId,
+          chunkIndex,
+          receivedCount: result.receivedCount,
+          totalChunks: result.totalChunks,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to store video chunk.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/videos/upload/complete/:uploadId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const uploadId = String(req.params.uploadId || '');
+      if (!isValidId(uploadId)) {
+        res.status(400).json({ error: 'Invalid upload identifier.' });
+        return;
+      }
+
+      const { sessionDir, metaPath, partPath } = resolveChunkSessionPaths(uploadId);
+
+      try {
+        const outcome = await withChunkSessionLock(uploadId, async () => {
+          if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+            return { status: 404 as const, error: 'Upload session not found or already finalized.' };
+          }
+
+          const rawMeta = await fsp.readFile(metaPath, 'utf8');
+          const session = JSON.parse(rawMeta) as ChunkUploadSession;
+
+          if (session.uid !== req.user!.uid) {
+            return { status: 403 as const, error: 'You do not have permission to complete this upload.' };
+          }
+
+          const uniqueChunks = new Set(session.receivedChunks);
+          if (uniqueChunks.size !== session.totalChunks) {
+            return {
+              status: 400 as const,
+              error: `Upload incomplete: received ${uniqueChunks.size} of ${session.totalChunks} chunks.`,
+            };
+          }
+
+          const stat = await fsp.stat(partPath);
+          if (stat.size !== session.fileSize) {
+            return {
+              status: 400 as const,
+              error: `Assembled file size (${stat.size}) does not match expected size (${session.fileSize}).`,
+            };
+          }
+
+          return { status: 200 as const, session };
+        });
+
+        if (outcome.status !== 200) {
+          res.status(outcome.status).json({ error: outcome.error });
+          return;
+        }
+
+        const { session } = outcome;
+        const filePath = await storage.saveVideoFromTemp(
+          partPath,
+          req.user.uid,
+          session.videoId,
+          session.safeFilename
+        );
+        await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+
+        const mediaToken = createMediaToken(req.user.uid, session.videoId, 7200);
+        const autoSettings = await getAutomationSettings(req.user.uid);
+        let autoPipelineJobId: string | undefined;
+
+        if (session.autoStart && autoSettings.autoProcessOnUpload) {
+          const autoJob = await enqueueAutoPipelineForVideo({
+            uid: req.user.uid,
+            sourceVideoId: session.videoId,
+            sourceVideoName: session.originalName,
+            storage,
+          });
+          autoPipelineJobId = autoJob.jobId;
+        }
+
+        res.status(201).json({
+          videoId: session.videoId,
+          filename: session.safeFilename,
+          originalName: session.originalName,
+          mimeType: session.mimeType,
+          fileSize: session.fileSize,
+          filePath,
+          storageProvider: storage.kind,
+          mediaToken,
+          autoPipelineJobId,
+        });
+      } catch (err) {
+        await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+        next(err);
+      }
+    }
+  );
+
+  app.delete(
+    '/api/videos/upload/:uploadId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const uploadId = String(req.params.uploadId || '');
+      if (!isValidId(uploadId)) {
+        res.status(400).json({ error: 'Invalid upload identifier.' });
+        return;
+      }
+
+      const { sessionDir, metaPath } = resolveChunkSessionPaths(uploadId);
+      await withChunkSessionLock(uploadId, async () => {
+        if (fs.existsSync(metaPath)) {
+          const rawMeta = await fsp.readFile(metaPath, 'utf8').catch(() => '');
+          if (rawMeta) {
+            const session = JSON.parse(rawMeta) as Partial<ChunkUploadSession>;
+            if (session.uid && session.uid !== req.user!.uid) {
+              throw new Error('FORBIDDEN');
+            }
+          }
+        }
+        await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => undefined);
+      }).catch((err: unknown) => {
+        if (err instanceof Error && err.message === 'FORBIDDEN') {
+          res.status(403).json({ error: 'You do not have permission to cancel this upload.' });
+          return true;
+        }
+        return false;
+      });
+
+      if (!res.headersSent) {
+        res.json({ aborted: true, uploadId });
+      }
+    }
+  );
 
   app.post(
     '/api/videos/upload',
@@ -282,6 +717,7 @@ async function startServer() {
 
         try {
           await extractPreviewThumbnail(diskPath, thumbDiskPath, probe.duration);
+          await storage.syncThumbnailToRemote(req.user.uid, videoId);
           thumbnailPath = `/thumbnails/${req.user.uid}/${videoId}.jpg`;
         } catch (thumbErr) {
           console.warn('Thumbnail extraction warning:', thumbErr);
@@ -450,8 +886,8 @@ async function startServer() {
       return;
     }
 
-    const thumbPath = storage.getThumbnailPath(uid, videoId);
-    if (!fs.existsSync(thumbPath)) {
+    const thumbPath = await storage.findUserThumbnailFile(uid, videoId);
+    if (!thumbPath || !fs.existsSync(thumbPath)) {
       res.status(404).json({ error: 'Thumbnail not generated yet.' });
       return;
     }
@@ -477,7 +913,6 @@ async function startServer() {
     }
   );
 
-  // Phase 2: AI Highlight Detection & Clip Generation endpoints
   app.post(
     '/api/videos/:videoId/process-highlights',
     requireFirebaseAuth,
@@ -494,7 +929,7 @@ async function startServer() {
         return;
       }
 
-      const maxClips = Math.min(8, Math.max(1, Number(req.body?.maxClips || 5)));
+      const maxClips = Math.min(240, Math.max(1, Number(req.body?.maxClips || 60)));
       const regenerate = Boolean(req.body?.regenerate);
       const rawStyle = typeof req.body?.subtitleStyle === 'string' ? req.body.subtitleStyle : 'clean';
       const subtitleStyle: SubtitlePreset =
@@ -603,8 +1038,8 @@ async function startServer() {
       return;
     }
 
-    const thumbPath = storage.getClipThumbnailPath(uid, clipId);
-    if (!fs.existsSync(thumbPath)) {
+    const thumbPath = await storage.findUserThumbnailFile(uid, clipId);
+    if (!thumbPath || !fs.existsSync(thumbPath)) {
       res.status(404).json({ error: 'Clip thumbnail not generated yet.' });
       return;
     }
@@ -628,7 +1063,6 @@ async function startServer() {
     }
   );
 
-  // Phase 3: Clip Editor re-rendering (9:16 framing, ASS subtitles, music ducking) & Frame Thumbnails
   app.post(
     '/api/clips/:clipId/render',
     requireFirebaseAuth,
@@ -648,6 +1082,7 @@ async function startServer() {
         return;
       }
 
+      let tempRenderPath = '';
       try {
         const probe = await probeVideoFile(sourceVideoPath);
         const startTime = Math.max(0, Number(req.body?.startTime ?? 0));
@@ -655,8 +1090,15 @@ async function startServer() {
         const endTime = Math.min(probe.duration, Math.max(startTime + 2, requestedEnd));
         const duration = Math.round((endTime - startTime) * 10) / 10;
 
+        const requestedFraming = req.body?.framingMode;
         const framingMode: VerticalFramingMode =
-          req.body?.framingMode === 'blur_backdrop' ? 'blur_backdrop' : 'crop_center';
+          requestedFraming === 'blur_backdrop'
+            ? 'blur_backdrop'
+            : requestedFraming === 'crop_center'
+              ? 'crop_center'
+              : isLandscapeWidescreen(probe.width, probe.height)
+                ? 'blur_backdrop'
+                : 'crop_center';
         const subtitleStyle: SubtitlePreset =
           req.body?.subtitleStyle === 'creator' || req.body?.subtitleStyle === 'minimal'
             ? req.body.subtitleStyle
@@ -714,7 +1156,7 @@ async function startServer() {
 
         const musicVolume = Math.min(0.8, Math.max(0.02, Number(req.body?.musicVolume ?? 0.2)));
         const outputClipPath = storage.getClipOutputPath(req.user.uid, clipId);
-        const tempRenderPath = `${outputClipPath}.rendering.mp4`;
+        tempRenderPath = `${outputClipPath}.rendering.mp4`;
 
         await renderVerticalClipWithEffects({
           sourceVideoPath,
@@ -729,10 +1171,12 @@ async function startServer() {
         });
 
         await fsp.rename(tempRenderPath, outputClipPath);
+        tempRenderPath = '';
 
         const thumbPath = storage.getClipThumbnailPath(req.user.uid, clipId);
         const thumbAt = Number(req.body?.thumbnailTimestamp ?? Math.min(2, duration * 0.2));
         await extractFrameAtTimestamp(outputClipPath, thumbPath, thumbAt).catch(() => undefined);
+        await storage.syncClipArtifactsToRemote(req.user.uid, clipId);
 
         const mediaToken = createMediaToken(req.user.uid, clipId, 7200);
         res.json({
@@ -751,6 +1195,10 @@ async function startServer() {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to render vertical clip.';
         res.status(500).json({ error: message });
+      } finally {
+        if (tempRenderPath) {
+          await fsp.rm(tempRenderPath, { force: true }).catch(() => undefined);
+        }
       }
     }
   );
@@ -775,6 +1223,7 @@ async function startServer() {
         const timestampSeconds = Math.max(0, Number(req.body?.timestampSeconds ?? 1));
         const thumbPath = storage.getClipThumbnailPath(req.user.uid, clipId);
         await extractFrameAtTimestamp(clipPath, thumbPath, timestampSeconds);
+        await storage.syncThumbnailToRemote(req.user.uid, clipId);
         const mediaToken = createMediaToken(req.user.uid, clipId, 7200);
         res.json({
           clipId,
@@ -789,7 +1238,6 @@ async function startServer() {
     }
   );
 
-  // Phase 4: AI Metadata Generation
   app.post(
     '/api/clips/:clipId/metadata',
     requireFirebaseAuth,
@@ -823,7 +1271,6 @@ async function startServer() {
     }
   );
 
-  // Phase 3: Music Library Upload, Stream & Delete
   app.post(
     '/api/music/upload',
     requireFirebaseAuth,
@@ -930,7 +1377,6 @@ async function startServer() {
     }
   );
 
-  // Phase 4 & 5: Resumable YouTube Publishing & Background Scheduler
   app.post(
     '/api/clips/:clipId/publish',
     requireFirebaseAuth,
@@ -962,11 +1408,11 @@ async function startServer() {
           : undefined;
 
       try {
-        const thumbPath = storage.getClipThumbnailPath(req.user.uid, clipId);
+        const thumbPath = await storage.findUserThumbnailFile(req.user.uid, clipId);
         const result = await uploadClipToYouTubeResumable({
           uid: req.user.uid,
           clipFilePath,
-          thumbnailPath: fs.existsSync(thumbPath) ? thumbPath : null,
+          thumbnailPath: thumbPath,
           title,
           description: typeof req.body?.description === 'string' ? req.body.description : '',
           tags: Array.isArray(req.body?.tags) ? req.body.tags.map(String) : ['Shorts'],
@@ -988,7 +1434,6 @@ async function startServer() {
     }
   );
 
-  // Full Autonomous Video-to-YouTube-Shorts Pipeline & Settings APIs
   app.get('/api/automation/settings', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!req.user) {
       res.status(401).json({ error: 'Authentication required.' });
@@ -1181,7 +1626,6 @@ async function startServer() {
     }
   );
 
-  // Phase 6: Real YouTube Analytics Endpoint
   app.get(
     '/api/youtube/analytics',
     requireFirebaseAuth,
@@ -1202,16 +1646,19 @@ async function startServer() {
     }
   );
 
-  // YouTube OAuth 2.0 endpoints
   app.get('/api/youtube/auth-url', requireFirebaseAuth, handleYouTubeAuthUrl);
   app.get(['/api/youtube/callback', '/api/youtube/callback/'], handleYouTubeCallback);
   app.get('/api/youtube/status', requireFirebaseAuth, handleYouTubeStatus);
   app.post('/api/youtube/refresh', requireFirebaseAuth, handleYouTubeRefresh);
   app.post('/api/youtube/disconnect', requireFirebaseAuth, handleYouTubeDisconnect);
 
-  // Error handler for API routes
+  // Return JSON 404 for unknown /api routes before SPA static fallback
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('API Error:', err);
+    console.error('API Error:', err instanceof Error ? err.message : 'Unexpected server error');
     const message = err instanceof Error ? err.message : 'Internal server error.';
     res.status(500).json({ error: message });
   });
@@ -1230,9 +1677,22 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CLIPFORGE AI studio server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down CLIPFORGE AI gracefully...`);
+    stopBackgroundScheduler();
+    clearInterval(cleanupTimer);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

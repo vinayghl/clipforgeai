@@ -6,6 +6,7 @@ import { updateUserSettings } from '../services/firestoreService';
 import {
   BLUEPRINT_CONSTRAINTS,
   type PublishFrequencyMode,
+  type SplitMode,
   type SubtitleStyle,
   type YouTubePrivacyStatus,
 } from '../types/studio';
@@ -31,7 +32,7 @@ export function SettingsPage() {
   } = useStudioData();
 
   const [timezone, setTimezone] = useState('Asia/Kolkata');
-  const [dailyLimit, setDailyLimit] = useState(5);
+  const [dailyLimit, setDailyLimit] = useState(100);
   const [preferredSlots, setPreferredSlots] = useState<string[]>(['09:00', '14:00', '19:30']);
   const [newSlot, setNewSlot] = useState('18:00');
   const [defaultSubtitleStyle, setDefaultSubtitleStyle] = useState<SubtitleStyle>('creator');
@@ -39,7 +40,12 @@ export function SettingsPage() {
   // Full Automation Controls
   const [autoProcessOnUpload, setAutoProcessOnUpload] = useState(true);
   const [autoPublishEnabled, setAutoPublishEnabled] = useState(true);
-  const [maxClipsPerVideo, setMaxClipsPerVideo] = useState(5);
+  const [splitMode, setSplitMode] = useState<SplitMode>('sequential');
+  const [sequentialClipSeconds, setSequentialClipSeconds] = useState(60);
+  const [splitUntilEnd, setSplitUntilEnd] = useState(true);
+  const [unlimitedDailyPublish, setUnlimitedDailyPublish] = useState(true);
+  const [autoSubtitlesEnabled, setAutoSubtitlesEnabled] = useState(true);
+  const [maxClipsPerVideo, setMaxClipsPerVideo] = useState(60);
   const [minQualityScore, setMinQualityScore] = useState(65);
   const [minClipDuration, setMinClipDuration] = useState(30);
   const [maxClipDuration, setMaxClipDuration] = useState(60);
@@ -57,7 +63,7 @@ export function SettingsPage() {
   useEffect(() => {
     if (settings) {
       setTimezone(settings.timezone || 'Asia/Kolkata');
-      setDailyLimit(settings.dailyLimit || 5);
+      setDailyLimit(settings.dailyLimit || 100);
       setPreferredSlots(settings.preferredSlots?.length ? settings.preferredSlots : ['09:00', '14:00', '19:30']);
       setDefaultSubtitleStyle(settings.defaultSubtitleStyle || 'creator');
     }
@@ -67,6 +73,11 @@ export function SettingsPage() {
     if (!automationSettings) return;
     setAutoProcessOnUpload(automationSettings.autoProcessOnUpload);
     setAutoPublishEnabled(automationSettings.autoPublishEnabled);
+    setSplitMode(automationSettings.splitMode === 'ai_highlights' ? 'ai_highlights' : 'sequential');
+    setSequentialClipSeconds(automationSettings.sequentialClipSeconds ?? 60);
+    setSplitUntilEnd(automationSettings.splitUntilEnd !== false);
+    setUnlimitedDailyPublish(automationSettings.unlimitedDailyPublish !== false);
+    setAutoSubtitlesEnabled(automationSettings.autoSubtitlesEnabled !== false);
     setMaxClipsPerVideo(automationSettings.maxClipsPerVideo);
     setMinQualityScore(automationSettings.minQualityScore);
     setMinClipDuration(automationSettings.minClipDuration);
@@ -119,6 +130,11 @@ export function SettingsPage() {
         saveAutomationPreferences({
           autoProcessOnUpload,
           autoPublishEnabled,
+          splitMode,
+          sequentialClipSeconds: Math.min(60, Math.max(15, sequentialClipSeconds)),
+          splitUntilEnd,
+          unlimitedDailyPublish,
+          autoSubtitlesEnabled,
           maxClipsPerVideo,
           minQualityScore,
           minClipDuration: clampedMinDur,
@@ -210,6 +226,28 @@ export function SettingsPage() {
 
           <div className="flex items-center justify-between gap-4">
             <div className="space-y-0.5">
+              <p className="text-sm font-medium text-white">Auto-Generate Highlighted Subtitles</p>
+              <p className="text-xs text-slate-400">
+                Transcribe speech per clip and burn synchronized subtitles (automatically skipped if video already has captions).
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoSubtitlesEnabled}
+              onClick={() => setAutoSubtitlesEnabled((v) => !v)}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md border transition-colors shrink-0 ${
+                autoSubtitlesEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-white/[0.04] border-white/[0.1] text-slate-300'
+              }`}
+            >
+              {autoSubtitlesEnabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
               <p className="text-sm font-medium text-white">Auto-Generate Title, Description &amp; Hashtags</p>
               <p className="text-xs text-slate-400">
                 Create SEO-tuned Shorts metadata automatically for each rendered clip before YouTube upload.
@@ -269,75 +307,174 @@ export function SettingsPage() {
           </div>
         </div>
 
-        {/* Highlight & Clip Generation Bounds */}
-        <div className="p-6 space-y-4">
-          <h3 className="text-sm font-semibold text-white">Clip Selection &amp; Quality Thresholds</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="space-y-1.5">
-              <label htmlFor="max-clips-input" className="block text-xs font-medium text-slate-300">
-                Max Clips / Video (1–12)
-              </label>
-              <input
-                id="max-clips-input"
-                type="number"
-                min={1}
-                max={12}
-                value={maxClipsPerVideo}
-                onChange={(e) => setMaxClipsPerVideo(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
-              />
+        {/* Clip Splitting Mode & Bounds */}
+        <div className="p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-semibold text-white">Video Splitting Mode</h3>
+              <p className="text-xs text-slate-400">
+                Sequential mode cuts consecutive clips back-to-back (0–60s, 60–120s, 120–180s...) until the end without highlight filtering.
+              </p>
             </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="min-score-input" className="block text-xs font-medium text-slate-300">
-                Min Quality Score (1–100)
-              </label>
-              <input
-                id="min-score-input"
-                type="number"
-                min={1}
-                max={100}
-                value={minQualityScore}
-                onChange={(e) => setMinQualityScore(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="min-dur-input" className="block text-xs font-medium text-slate-300">
-                Min Duration (15–55s)
-              </label>
-              <input
-                id="min-dur-input"
-                type="number"
-                min={15}
-                max={55}
-                value={minClipDuration}
-                onChange={(e) => setMinClipDuration(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="max-dur-input" className="block text-xs font-medium text-slate-300">
-                Max Duration (20–60s)
-              </label>
-              <input
-                id="max-dur-input"
-                type="number"
-                min={20}
-                max={60}
-                value={maxClipDuration}
-                onChange={(e) => setMaxClipDuration(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
-              />
+            <div className="inline-flex items-center gap-1 p-1 bg-[#0B0D10] border border-white/[0.08] rounded-md shrink-0">
+              <button
+                type="button"
+                onClick={() => setSplitMode('sequential')}
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+                  splitMode === 'sequential'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Sequential 60s Split
+              </button>
+              <button
+                type="button"
+                onClick={() => setSplitMode('ai_highlights')}
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+                  splitMode === 'ai_highlights'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                AI Highlights
+              </button>
             </div>
           </div>
+
+          {splitMode === 'sequential' ? (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+              <div className="space-y-1.5">
+                <label htmlFor="seq-dur-input" className="block text-xs font-medium text-slate-300">
+                  Clip Interval (15–60s)
+                </label>
+                <input
+                  id="seq-dur-input"
+                  type="number"
+                  min={15}
+                  max={60}
+                  value={sequentialClipSeconds}
+                  onChange={(e) => setSequentialClipSeconds(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-slate-300">Split Until End of Video</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={splitUntilEnd}
+                  onClick={() => setSplitUntilEnd((v) => !v)}
+                  className={`w-full px-3 py-2 text-xs font-medium rounded-md border text-left transition-colors ${
+                    splitUntilEnd
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-[#0B0D10] border-white/[0.1] text-slate-300'
+                  }`}
+                >
+                  {splitUntilEnd ? 'ON — Full Video (up to 240 clips)' : 'OFF — Respect Max Clips limit'}
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="max-clips-input" className="block text-xs font-medium text-slate-300">
+                  Max Clips / Video (1–240)
+                </label>
+                <input
+                  id="max-clips-input"
+                  type="number"
+                  min={1}
+                  max={240}
+                  disabled={splitUntilEnd}
+                  value={maxClipsPerVideo}
+                  onChange={(e) => setMaxClipsPerVideo(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white disabled:opacity-45 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="space-y-1.5">
+                <label htmlFor="max-clips-input" className="block text-xs font-medium text-slate-300">
+                  Max Clips / Video (1–240)
+                </label>
+                <input
+                  id="max-clips-input"
+                  type="number"
+                  min={1}
+                  max={240}
+                  value={maxClipsPerVideo}
+                  onChange={(e) => setMaxClipsPerVideo(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="min-score-input" className="block text-xs font-medium text-slate-300">
+                  Min Quality Score (1–100)
+                </label>
+                <input
+                  id="min-score-input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={minQualityScore}
+                  onChange={(e) => setMinQualityScore(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="min-dur-input" className="block text-xs font-medium text-slate-300">
+                  Min Duration (15–55s)
+                </label>
+                <input
+                  id="min-dur-input"
+                  type="number"
+                  min={15}
+                  max={55}
+                  value={minClipDuration}
+                  onChange={(e) => setMinClipDuration(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="max-dur-input" className="block text-xs font-medium text-slate-300">
+                  Max Duration (20–60s)
+                </label>
+                <input
+                  id="max-dur-input"
+                  type="number"
+                  min={20}
+                  max={60}
+                  value={maxClipDuration}
+                  onChange={(e) => setMaxClipDuration(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Publishing Frequency, Spacing, Visibility, Daily Limit */}
         <div className="p-6 space-y-4">
-          <h3 className="text-sm font-semibold text-white">YouTube Publishing Rules &amp; Cadence</h3>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <h3 className="text-sm font-semibold text-white">YouTube Publishing Rules &amp; Cadence</h3>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={unlimitedDailyPublish}
+              onClick={() => setUnlimitedDailyPublish((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors shrink-0 ${
+                unlimitedDailyPublish
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-white/[0.04] border-white/[0.1] text-slate-300'
+              }`}
+            >
+              Back-to-Back Unlimited: {unlimitedDailyPublish ? 'ON' : 'OFF'}
+            </button>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="space-y-1.5">
               <label htmlFor="freq-select" className="block text-xs font-medium text-slate-300">
@@ -372,16 +509,17 @@ export function SettingsPage() {
 
             <div className="space-y-1.5">
               <label htmlFor="daily-limit-input" className="block text-xs font-medium text-slate-300">
-                Max Shorts / Day (1–25)
+                Max Shorts / Day (1–250)
               </label>
               <input
                 id="daily-limit-input"
                 type="number"
                 min={1}
-                max={25}
+                max={250}
+                disabled={unlimitedDailyPublish}
                 value={dailyLimit}
                 onChange={(e) => setDailyLimit(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white focus:outline-none focus:border-blue-500"
+                className="w-full px-3 py-2 text-sm font-mono-tabular bg-[#0B0D10] border border-white/[0.1] rounded-md text-white disabled:opacity-45 focus:outline-none focus:border-blue-500"
               />
             </div>
 
@@ -401,6 +539,11 @@ export function SettingsPage() {
               </select>
             </div>
           </div>
+          {autoPublishEnabled && !unlimitedDailyPublish && dailyLimit < maxClipsPerVideo && (
+            <p className="text-xs text-amber-300">
+              Note: Max Shorts / Day ({dailyLimit}) is lower than Max Clips / Video ({maxClipsPerVideo}). Turn on Back-to-Back Unlimited or raise Max Shorts / Day to publish all clips immediately.
+            </p>
+          )}
         </div>
 
         {/* Timezone, Slots & Subtitle Preset */}

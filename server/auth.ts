@@ -11,9 +11,9 @@ interface FirebaseAppletConfig {
 }
 
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-let projectId = process.env.FIREBASE_PROJECT_ID || '';
+let projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
 
-if (fs.existsSync(configPath)) {
+if (!projectId && fs.existsSync(configPath)) {
   try {
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as FirebaseAppletConfig;
     if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
@@ -30,7 +30,23 @@ const adminApp = projectId
     : initializeApp({ projectId })
   : null;
 
-const MEDIA_SECRET = process.env.MEDIA_SIGNING_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveMediaSecret(): string {
+  const explicit = process.env.MEDIA_SIGNING_SECRET?.trim();
+  if (explicit) {
+    return crypto.createHmac('sha256', 'clipforge-media-v1').update(explicit).digest('hex');
+  }
+  const fallbackKey = process.env.TOKEN_ENCRYPTION_KEY?.trim();
+  if (fallbackKey) {
+    return crypto.createHmac('sha256', 'clipforge-media-derived-v1').update(fallbackKey).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const MEDIA_SECRET = resolveMediaSecret();
+
+export function getConfiguredFirebaseProjectId(): string {
+  return projectId;
+}
 
 export interface AuthenticatedUser {
   uid: string;

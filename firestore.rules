@@ -237,7 +237,7 @@ service cloud.firestore {
         && isValidId(data.userId)
         && data.userId == request.auth.uid
         && isNonEmptyString(data.timezone, 64) && data.timezone.size() >= 2
-        && (data.dailyLimit is int || data.dailyLimit is float) && data.dailyLimit >= 1 && data.dailyLimit <= 25
+        && (data.dailyLimit is int || data.dailyLimit is float) && data.dailyLimit >= 1 && data.dailyLimit <= 250
         && data.preferredSlots is list && data.preferredSlots.size() <= 12
         && (data.preferredSlots.size() == 0 || (data.preferredSlots[0] is string && data.preferredSlots[0].size() <= 16))
         && data.autoPublishPaused is bool

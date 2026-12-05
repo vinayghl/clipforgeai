@@ -97,11 +97,35 @@ def cut_highlight_clip(
     has_audio: bool = True,
     ass_path: Path | None = None,
 ) -> Path:
+    from backend.app.services.ffprobe import probe_video_file
+
     output_clip_path.parent.mkdir(parents=True, exist_ok=True)
-    vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1"
+    is_widescreen = False
+    try:
+        meta = probe_video_file(video_path)
+        w = float(meta.get("width") or 0)
+        h = float(meta.get("height") or 0)
+        is_widescreen = w > 0 and h > 0 and (w / h) >= 1.35
+    except Exception:
+        is_widescreen = False
+
+    if is_widescreen:
+        filter_parts = [
+            "[0:v]split=2[bg][fg]",
+            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=28[bg_blur]",
+            "[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fg_scaled]",
+            "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,setsar=1[v_framed]",
+        ]
+    else:
+        filter_parts = [
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v_framed]"
+        ]
+
     if ass_path and ass_path.exists():
         escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
-        vf = f"{vf},ass='{escaped}'"
+        filter_parts.append(f"[v_framed]ass='{escaped}'[v_out]")
+    else:
+        filter_parts.append("[v_framed]null[v_out]")
 
     cmd = [
         "ffmpeg",
@@ -112,8 +136,10 @@ def cut_highlight_clip(
         f"{max(1.0, duration):.2f}",
         "-i",
         str(video_path),
-        "-vf",
-        vf,
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[v_out]",
         "-c:v",
         "libx264",
         "-preset",
@@ -125,6 +151,8 @@ def cut_highlight_clip(
     ]
     if has_audio:
         cmd.extend([
+            "-map",
+            "0:a?",
             "-af",
             "aresample=48000:async=1,highpass=f=80,afftdn=nf=-22,loudnorm=I=-14:TP=-1.5:LRA=11",
             "-c:a",

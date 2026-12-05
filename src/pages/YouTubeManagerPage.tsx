@@ -68,6 +68,7 @@ export function YouTubeManagerPage() {
       const origin = event.origin;
       const isTrusted =
         origin === window.location.origin ||
+        origin.endsWith('.onrender.com') ||
         origin.endsWith('.run.app') ||
         origin.startsWith('http://localhost') ||
         origin.startsWith('http://127.0.0.1');
@@ -172,7 +173,7 @@ export function YouTubeManagerPage() {
 
   const browserRedirect = `${window.location.origin}/api/youtube/callback`;
   const activeRedirect = statusData?.redirectUri || browserRedirect;
-  const fastapiRedirect = 'http://localhost:8000/api/youtube/callback';
+  const fastapiRedirect = statusData?.fastapiLocalRedirectUri || '';
 
   return (
     <div className="space-y-8 max-w-4xl">
@@ -392,7 +393,7 @@ export function YouTubeManagerPage() {
             </div>
           </div>
 
-          {activeRedirect !== fastapiRedirect && (
+          {fastapiRedirect && activeRedirect !== fastapiRedirect && (
             <div className="space-y-1.5">
               <p className="text-slate-500">
                 Optional Local FastAPI Redirect URI (Only if running standalone Python backend on port 8000)
